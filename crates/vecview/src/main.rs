@@ -1278,7 +1278,7 @@ const ACTIONS: &[(&str, Action, &[&str])] = &[
     ("copy_mode", Action::EnterCopyMode, &["y"]),
     ("export_pdf", Action::ExportPdf, &["e"]),
     ("help", Action::ToggleHelp, &["?"]),
-    ("quit", Action::Quit, &["q", "esc", "ctrl+c"]),
+    ("quit", Action::Quit, &["q", "ctrl+c"]),
 ];
 
 /// Holds the key (code + whether Ctrl) -> action lookup table, plus the effective bindings for the
@@ -3236,6 +3236,9 @@ mod tests {
         assert!(matches!(km.action(&key(KeyCode::Char('h'), false)), Some(Action::FirstPage)));
         assert!(matches!(km.action(&key(KeyCode::Char('l'), false)), Some(Action::LastPage)));
         assert!(matches!(km.action(&key(KeyCode::Char('c'), true)), Some(Action::Quit)));
+        // Esc is not bound to quit: it is the copy-mode cancel key, and a stray extra Esc after
+        // leaving copy mode must not close the viewer.
+        assert!(km.action(&key(KeyCode::Esc, false)).is_none());
         // The old hjkl pan is unassigned by default (h/l are different actions, j/k are pages).
         assert!(matches!(km.action(&key(KeyCode::Char('j'), false)), Some(Action::NextPage)));
     }
