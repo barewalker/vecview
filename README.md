@@ -146,7 +146,7 @@ vv --render paper.pdf --size 700x900 --page 3 -o -    # send page 3 to stdout
 | `y` | Enter text selection (copy mode) |
 | `e` | Export to PDF (Typst / Markdown only) → `<file>.pdf` |
 | `?` | Show help |
-| `q` / `Esc` / `Ctrl-C` | Quit |
+| `q` / `Ctrl-C` | Quit |
 
 Keys can be remapped under `[keys]` in `config.toml` (the `?` help shows the path).
 
