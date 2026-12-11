@@ -1797,8 +1797,8 @@ fn overlay_selection(rgba: &mut [u8], out_w: u32, out_h: u32, viewport: [f32; 4]
         // the frame markedly more expensive to compress for transfer (measured at roughly three
         // times the usual zlib cost while a selection was live).
         let mut span: Option<[f32; 4]> = None; // [x0, y0, x1, y1] in page coordinates.
-        for i in s..=e {
-            let r = cm.glyphs[i].rect;
+        for g in &cm.glyphs[s..=e] {
+            let r = g.rect;
             if r[2] <= 0.0 || r[3] <= 0.0 {
                 continue; // A character with no rect, such as a line break.
             }
