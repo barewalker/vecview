@@ -5,6 +5,21 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **vv hung at startup under WSL.** Mesa's Vulkan `device_select` layer asks the
+  Wayland compositor (WSLg) which GPU is the default and can wait for its reply
+  forever, so SVG and Typst never appeared and nothing was printed. vv picks its
+  adapter itself, so it now turns the layer off (`NODEVICE_SELECT=1`) unless you
+  chose a GPU with `MESA_VK_DEVICE_SELECT`.
+
+### Added
+
+- Prebuilt binaries on GitHub Releases again, and a README section on running
+  under WSL with Windows Terminal.
+
 ## [0.2.3] - 2026-12-11
 
 ### Changed

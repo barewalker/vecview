@@ -253,6 +253,7 @@ fn main() -> Result<()> {
     // Seed the rendering/terminal variables from the config file before anything reads them (each
     // reader caches its first lookup). Still single-threaded here, as `set_var` requires.
     apply_config_env();
+    disable_vk_device_select();
     let scale = resolve_scale(args.scale);
     // Output backend: CLI argument > VECVIEW_BACKEND environment variable (auto-detected if unset).
     let backend_choice = args
@@ -1409,6 +1410,21 @@ fn config_value_to_env(v: &toml::Value) -> Option<String> {
 /// must not mask the config file.
 fn env_is_set(var: &str) -> bool {
     std::env::var_os(var).is_some_and(|v| !v.is_empty())
+}
+
+/// Keep Mesa's `VK_LAYER_MESA_device_select` implicit layer out of our Vulkan instance.
+///
+/// The layer works out the "default" GPU by connecting to the display server named in
+/// `WAYLAND_DISPLAY` and waiting for its reply. Under WSL that server is WSLg, which can accept the
+/// connection and never answer, so vv hung forever while creating the renderer — before printing
+/// anything. vv renders headlessly and picks its adapter itself, so it has no use for the layer.
+/// Someone who chose a GPU through `MESA_VK_DEVICE_SELECT` needs the layer, so leave it on for them.
+/// Must run while still single-threaded, as `set_var` requires.
+fn disable_vk_device_select() {
+    if env_is_set("MESA_VK_DEVICE_SELECT") || env_is_set("NODEVICE_SELECT") {
+        return;
+    }
+    std::env::set_var("NODEVICE_SELECT", "1");
 }
 
 /// Fill in the rendering/terminal environment variables from the config file, for those the

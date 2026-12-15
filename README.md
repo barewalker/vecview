@@ -61,9 +61,11 @@ cargo install --path crates/vecview
 # or: cargo build --release  →  target/release/vv
 ```
 
-Prebuilt binaries (built against an older glibc for broad portability) are attached
-to each [GitHub Release](https://github.com/barewalker/vecview/releases) — download
-`vv`, `chmod +x vv`, and put it on your `PATH` if you'd rather not build it yourself.
+Prebuilt Linux x86_64 binaries are attached to the
+[GitHub Releases](https://github.com/barewalker/vecview/releases) (from 0.2.4 on; 0.1.0
+also has one). They are built against glibc 2.35, so they run on Ubuntu 22.04 and
+later, including WSL, and they embed libpdfium. Download `vv`, `chmod +x vv`, and put
+it on your `PATH` if you'd rather not build it yourself.
 
 The installed command is **`vv`** (the project's full name is vecview).
 
@@ -227,6 +229,29 @@ sixel:
 ```tmux
 set -as terminal-features '*:sixel'
 ```
+
+### Using it on WSL (Windows Terminal)
+
+Windows Terminal 1.22 or later shows Sixel, and vv picks it automatically there
+(`WT_SESSION` is passed into WSL). The prebuilt binary runs on a stock Ubuntu 24.04 WSL
+install: Ubuntu ships Mesa's software Vulkan driver (lavapipe), so no GPU setup is
+needed. If you see `failed to acquire a GPU adapter`, install it with
+`sudo apt install mesa-vulkan-drivers`.
+
+Typst under WSL only sees the Linux fonts, so Japanese and other CJK text shows as
+boxes until you install some:
+
+```bash
+sudo apt install fonts-noto-cjk
+```
+
+Pointing typst at the Windows fonts (`export TYPST_FONT_PATHS=/mnt/c/Windows/Fonts`)
+works too, but reading them across the Windows drive adds several seconds to every
+start.
+
+Keep the files you preview in the Linux filesystem (e.g. under `~`). Live reload relies
+on inotify, which doesn't report changes that Windows programs make under `/mnt/c`, and
+`typst watch` misses edits there even when they come from WSL.
 
 ### Configuration file
 
