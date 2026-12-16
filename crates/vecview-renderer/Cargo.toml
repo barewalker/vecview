@@ -6,7 +6,6 @@ authors.workspace = true
 description = "Headless GPU renderer for vecview: lyon tessellation + wgpu, with RGBA readback."
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 

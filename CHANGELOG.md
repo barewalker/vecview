@@ -5,6 +5,25 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **PNG and JPEG images.** Transparency is shown on white, and the orientation
+  recorded by cameras is respected.
+- **HTML files**, laid out in-process by Blitz, so no browser is needed. Text stays
+  sharp when zoomed and can be copied, and the page redraws when it or its local CSS
+  and images change. Scripts are not run and nothing is fetched from the network. The
+  layout width is `VECVIEW_HTML_WIDTH` (`html_width` under `[render]`, default 900).
+  Build with `--no-default-features` to leave HTML out.
+- **`~/.config/vecview/html.css`**, your own default style for HTML files. Whatever
+  the page itself specifies takes precedence.
+
+### Fixed
+
+- A PDF that changed on disk could occasionally stay on screen in its old version,
+  because the redraw was dropped together with the requests made before the reload.
+
 ## [0.2.4] - 2026-12-15
 
 ### Fixed

@@ -3,10 +3,9 @@ name = "vecview"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
-description = "Display vector graphics (SVG / Typst / PDF) in your terminal at full vector quality. Installs the `vv` command."
+description = "Display documents (SVG / Typst / Markdown / PDF / HTML) and images in your terminal, re-rendered sharply at every zoom. Installs the `vv` command."
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme = "../../README.md"
@@ -24,14 +23,26 @@ vecview-renderer = { path = "../vecview-renderer", version = "0.2.4" }
 vecview-output = { path = "../vecview-output", version = "0.2.4" }
 clap.workspace = true
 anyhow.workspace = true
-notify.workspace = true
 notify-debouncer-full.workspace = true
 crossterm.workspace = true
 base64.workspace = true
 ctrlc = "3"
 toml = "0.8"
 # Used for PNG output in headless rendering (--render).
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# Resampling PNG/JPEG pages to the view.
+fast_image_resize = "6"
+# HTML: layout, painting and CPU rasterization. Pre-1.0, so pinned exactly.
+blitz-dom = { version = "=0.3.0-beta.7", default-features = false, features = ["svg", "woff", "system-fonts", "floats"], optional = true }
+blitz-html = { version = "=0.3.0-beta.7", default-features = false, optional = true }
+blitz-paint = { version = "=0.3.0-beta.7", default-features = false, features = ["svg"], optional = true }
+blitz-traits = { version = "=0.3.0-beta.7", optional = true }
+anyrender = { version = "0.16", optional = true }
+anyrender_vello_cpu = { version = "0.20", optional = true }
+kurbo = { version = "0.13", optional = true }
+peniko = { version = "0.6", optional = true }
+encoding_rs = { version = "0.8", optional = true }
+data-url = { version = "0.3", optional = true }
 
 [dev-dependencies]
 icy_sixel = "0.5.0"
@@ -39,6 +50,12 @@ icy_sixel = "0.5.0"
 libc = "0.2"
 
 [features]
+default = ["html"]
+# Display HTML files. Brings in a CSS engine, which is most of the build time.
+html = [
+    "dep:blitz-dom", "dep:blitz-html", "dep:blitz-paint", "dep:blitz-traits", "dep:anyrender",
+    "dep:anyrender_vello_cpu", "dep:kurbo", "dep:peniko", "dep:encoding_rs", "dep:data-url",
+]
 # Pass through to vecview-pdf: embed libpdfium in the binary so `cargo install vecview
 # --features bundled` needs nothing fetched by hand. See that crate for why it is opt-in.
 bundled = ["vecview-pdf/bundled"]

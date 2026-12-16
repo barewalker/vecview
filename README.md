@@ -1,11 +1,13 @@
 # vecview
 
-A CLI tool that displays vector documents (SVG / Typst / Markdown / PDF) in your
+A CLI tool that displays documents (SVG / Typst / Markdown / PDF / HTML) in your
 terminal **at full vector quality, without rasterizing**. SVG and Typst are
 tessellated with `lyon` and rendered by `wgpu` (GPU), with anti-aliasing performed
 freshly at the current display resolution every time — so zooming in never
 degrades the image. Markdown is rendered through Typst (via the `cmarker` package)
-so it gets the same vector quality. PDFs are rasterized directly by `pdfium`.
+so it gets the same vector quality. PDFs are rasterized directly by `pdfium`,
+and HTML is laid out in-process by [Blitz](https://github.com/DioxusLabs/blitz), no
+browser needed. PNG and JPEG images open too.
 
 The primary goal is to **keep the live preview of Typst (and Markdown) documents
 you edit in nvim entirely inside the terminal**. No browser required — every time
@@ -23,7 +25,7 @@ bitmap and gets blurry. vecview is a **renderer, not a bitmap viewer**:
 - **Re-rasterized vector quality.** SVG/Typst/Markdown are re-tessellated and
   re-rendered (GPU, MSAA + supersampling) at the *current* zoom every time, so the
   image stays crisp no matter how far you magnify. PDFs are re-rasterized per
-  viewport by pdfium for the same effect.
+  viewport by pdfium for the same effect, and HTML by Blitz.
 - **Typst & Markdown live preview, in-terminal.** Edit in nvim, save, and the
   preview updates — no browser, no separate render step. Terminal-completed Typst
   live preview is essentially unique to vecview.
@@ -44,10 +46,12 @@ cargo install vecview --features bundled
 cargo install vecview
 ```
 
+Building needs Rust 1.96 or newer (`rustup update` if yours is older).
+
 `--features bundled` is the one-command route: nothing else to download, and PDF
 works out of the box. It isn't the default because it needs network access *during
-the build* (which would break offline and air-gapped builds) and takes the binary
-from 15 MB to 28 MB. See [runtime dependencies](#runtime-dependencies) if you'd
+the build* (which would break offline and air-gapped builds) and adds about 13 MB to
+the binary. See [runtime dependencies](#runtime-dependencies) if you'd
 rather supply the library yourself.
 
 Other options:
@@ -64,8 +68,12 @@ cargo install --path crates/vecview
 Prebuilt Linux x86_64 binaries are attached to the
 [GitHub Releases](https://github.com/barewalker/vecview/releases) (from 0.2.4 on; 0.1.0
 also has one). They are built against glibc 2.35, so they run on Ubuntu 22.04 and
-later, including WSL, and they embed libpdfium. Download `vv`, `chmod +x vv`, and put
-it on your `PATH` if you'd rather not build it yourself.
+later, including WSL, and they embed libpdfium. If you'd rather not build it yourself:
+
+```bash
+chmod +x vv-x86_64-linux-gnu
+mv vv-x86_64-linux-gnu ~/.local/bin/vv
+```
 
 The installed command is **`vv`** (the project's full name is vecview).
 
@@ -96,11 +104,13 @@ mv lib/libpdfium.so ~/.local/lib/
 ## Usage
 
 ```bash
-vv <FILE>            # SVG / Typst (.typ) / Markdown (.md) / PDF
+vv <FILE>            # SVG / Typst (.typ) / Markdown (.md) / PDF / HTML / PNG / JPEG
 vv doc.typ           # spawns `typst watch` internally and live-redraws on every save
 vv notes.md          # render Markdown via Typst (cmarker); live-redraws on every save
 vv paper.pdf         # display a PDF (watches the file for changes and redraws)
 vv diagram.svg       # display an SVG (also usable as a general-purpose SVG viewer)
+vv report.html       # display an HTML file; redraws when it, its CSS or its images change
+vv photo.jpg         # display a PNG or JPEG image
 
 # Export Typst / Markdown to PDF (no display), then exit
 vv --pdf notes.md            # -> notes.pdf  (or `-o out.pdf` for a custom path)
@@ -111,13 +121,41 @@ vv doc.typ -s 2              # supersampling factor (default 1)
 vv doc.typ -b sixel          # force a backend [kitty|tmux|sixel|framebuffer]
 ```
 
+### HTML
+
+HTML is laid out at a fixed width (900 CSS pixels; set `VECVIEW_HTML_WIDTH` to change
+it) and split into A4-shaped pages, breaking between lines rather than through them.
+Zooming re-renders the text at the new size, and copy mode works.
+
+It is meant for documents such as reports and generated manuals, not as a browser:
+
+- **JavaScript is not run.** Content a page builds with a script (interactive charts,
+  3D views, `<canvas>`) does not appear.
+- **Nothing is fetched from the network.** Only local files and `data:` URLs are loaded,
+  so web fonts, stylesheets and images with an `http(s)` address are left out.
+
+To set your own defaults, put a stylesheet at `~/.config/vecview/html.css` (next to
+[`config.toml`](#configuration-file)). It applies to every HTML file, but anything the
+page itself specifies wins, so plain pages take on your style and designed ones keep
+theirs. Mark a declaration `!important` to override the page as well. Edits show up
+immediately. `@import` and relative `url()` are not supported in this file.
+
+```css
+body { font-family: "Noto Sans JP", sans-serif; line-height: 1.8; margin: 40px; }
+table { border-collapse: collapse; }
+th, td { border: 1px solid #999; padding: 4px 12px; }
+```
+
+HTML support accounts for most of the build time and about half of the binary. To leave
+it out, build with `--no-default-features`.
+
 ### Headless rendering (`--render`)
 
 A mode that renders a single page to a PNG and exits, with no terminal and no
 interaction. It's the foundation for editor/file-manager integrations (the yazi
 previewer and the nvim plugin) that just need to "produce one image at a given
 size." The render path is the same as normal display (PDF = pdfium,
-SVG/Typst = wgpu).
+SVG/Typst = wgpu, HTML = Blitz).
 
 ```bash
 vv --render doc.typ --size 800x1000 -o preview.png   # output page 1 as PNG
@@ -181,9 +219,9 @@ clipboard even over SSH or tmux (tmux requires `allow-passthrough on`).
 Supported formats: **PDF** has a text layer natively. **Typst** is displayed as
 SVG (vector quality), and when you enter copy mode the same `.typ` is also
 compiled to PDF in the background, whose glyphs and coordinates drive the
-selection (Typst's SVG turns glyphs into paths and carries no text). A standalone
-`.svg`, and Markdown (`.md`), have no text layer, so copy mode is unavailable
-there.
+selection (Typst's SVG turns glyphs into paths and carries no text). **HTML** text can
+be selected as well. A standalone `.svg`, Markdown (`.md`), and images have no text
+layer, so copy mode is unavailable there.
 
 ### Editor / file-manager integration (yazi / nvim)
 
@@ -293,6 +331,7 @@ Each variable below has a matching config key, shown in the third column.
 | `VECVIEW_BACKEND` | auto-detect | `render.backend` | Force a backend `[kitty\|tmux\|sixel\|framebuffer]` |
 | `VECVIEW_AA_SS` | `2` | `render.aa_ss` | Internal supersampling for SVG/Typst/Markdown anti-aliasing (1..=4). The scene is rendered at this multiple and downsampled back, sharpening text/curve edges **without** enlarging the transferred image. `1` disables it (faster, but jaggier). Independent of `-s` |
 | `VECVIEW_MD_PAGE` | `a4` | `render.md_page` | Page geometry for Markdown. A typst paper name (e.g. `a4`, `us-letter`) paginates long documents into pages you flip with `j`/`k`; `auto` makes one continuous (scroll-only) page |
+| `VECVIEW_HTML_WIDTH` | `900` | `render.html_width` | Layout width for HTML in CSS pixels (200–4000). Smaller makes the text larger on screen |
 | `VECVIEW_SCALE` | `1` | `render.scale` | Transfer-resolution supersampling factor (1..=4). Also settable with `-s`. Sends a larger image for the terminal to downscale; sharper but transfer size grows with the square of the factor (can destabilize tmux/sixel) |
 | `VECVIEW_PDFIUM_LIB` | auto | `render.pdfium_lib` | Explicit path to `libpdfium.so`. Searched at `~/.local/lib/libpdfium.so` then the system paths if unset |
 | `VECVIEW_CELL_PX` | auto | `terminal.cell_px` | Manual override of the terminal cell size `WxH`. Normally auto-detected (`TIOCGWINSZ`, or a `CSI 16t` query that works through tmux); set this only if detection is wrong or unavailable |
@@ -323,6 +362,8 @@ Each variable below has a matching config key, shown in the third column.
                                                                   ▼
                             wgpu (offscreen · MSAA · display resolution)──> RGBA
 .pdf ──pdfium──(viewport re-rasterize)────────────────────────────> RGBA
+.html ──Blitz──(viewport re-rasterize, CPU)───────────────────────> RGBA
+.png .jpg ──(viewport resample)───────────────────────────────────> RGBA
                                                               │
                           ┌──────────────────────┬────────────┴─────────┐
                           ▼                       ▼                      ▼
@@ -333,7 +374,7 @@ Crate layout (Cargo workspace):
 
 | Crate | Role |
 |---|---|
-| `vecview` | CLI entry point. Spawns `typst watch`, watches files, runs the live redraw loop |
+| `vecview` | CLI entry point. Spawns `typst watch`, watches files, runs the live redraw loop. Also opens HTML and images |
 | `vecview-core` | Format-agnostic abstractions (`Document` / `OutputBackend` / `Page` / `PathData`) |
 | `vecview-svg` | Parses SVG with `usvg` and converts it to a `Page` (preserving curve information) |
 | `vecview-renderer` | `lyon` tessellation + headless `wgpu` rendering + RGBA readback |
@@ -352,7 +393,7 @@ Headless GPU rendering requires a Vulkan driver (Mesa RADV/ANV, etc.).
 
 ## Status and roadmap
 
-Implemented: display of SVG / Typst / Markdown / PDF, live redraw on file changes, Kitty
+Implemented: display of SVG / Typst / Markdown / PDF / HTML / PNG / JPEG, live redraw on file changes, Kitty
 (+ tmux placeholder) / Sixel (+ tmux) / Framebuffer output, high-resolution
 vector-quality rendering, interactive zoom and multi-page navigation, text
 selection and copy, correct placement within a tmux pane, and handling of window

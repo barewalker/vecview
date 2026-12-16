@@ -20,21 +20,19 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::SystemTime;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 
 use crate::{fill_letterbox, fit_zoom_center, viewport_for, Fit, Msg};
 
 /// A document the worker rasterizes pages from.
 ///
-/// Implementations are built on the worker thread and never leave it. Today that is the PDF source;
-/// a single-image source (jpg/png, decoded once and scaled per request) fits the same shape — one
-/// page, no content box worth computing, no text layer — and so would a multi-frame one, which is
-/// why pages are addressed by index rather than assumed singular.
-trait PageSource {
+/// Implementations are built on the worker thread and never leave it: PDF here, PNG/JPEG in
+/// [`crate::raster`], HTML in [`crate::html`].
+pub trait PageSource {
     /// Number of addressable pages. 1 for a single image.
     fn page_count(&self) -> usize;
 
-    /// Page dimensions in the source's own units (points for PDF; pixels for a raster image).
+    /// Page dimensions in the source's own units (points for PDF, pixels for an image, CSS pixels for HTML).
     fn page_size(&self, page: usize) -> Result<(f32, f32)>;
 
     /// Rasterize the viewport rect `[x, y, w, h]` of `page` into `out_w × out_h` RGBA8 pixels.
@@ -51,10 +49,10 @@ trait PageSource {
         Ok(Vec::new())
     }
 
-    /// Whether a letterbox needs painting outside the page after rendering. pdfium clears the whole
-    /// bitmap to white, so the bands beside a page are indistinguishable from the page itself.
-    fn needs_letterbox(&self) -> bool {
-        true
+    /// Other files the document is made of (an HTML page's stylesheets and images), so that changes
+    /// to them reload it too.
+    fn dependencies(&self) -> Vec<PathBuf> {
+        Vec::new()
     }
 }
 
@@ -184,7 +182,7 @@ impl Drop for RenderWorker {
 fn run(path: PathBuf, rx: Receiver<Job>, out: Sender<Msg>) {
     let mut source = match open(&path) {
         Ok(s) => {
-            let _ = out.send(Msg::Opened { pages: s.page_count() });
+            let _ = out.send(opened(s.as_ref()));
             Some(s)
         }
         Err(e) => {
@@ -218,12 +216,14 @@ fn run(path: PathBuf, rx: Receiver<Job>, out: Sender<Msg>) {
             return;
         }
 
-        if queue.iter().any(|j| matches!(j, Job::Reopen)) {
-            // Everything queued refers to the old edition, so none of it survives the reopen.
-            queue.clear();
+        if let Some(i) = queue.iter().rposition(|j| matches!(j, Job::Reopen)) {
+            // Everything queued before the reopen refers to the old edition, so none of it
+            // survives. What came after it asks for the new one — typically the redraw that shows
+            // the change — and has to be kept.
+            queue.drain(..=i);
             match open(&path) {
                 Ok(s) => {
-                    let _ = out.send(Msg::Opened { pages: s.page_count() });
+                    let _ = out.send(opened(s.as_ref()));
                     source = Some(s);
                 }
                 Err(e) => {
@@ -290,6 +290,10 @@ fn run(path: PathBuf, rx: Receiver<Job>, out: Sender<Msg>) {
     }
 }
 
+fn opened(src: &dyn PageSource) -> Msg {
+    Msg::Opened { pages: src.page_count(), deps: src.dependencies() }
+}
+
 fn emit_view(
     src: &dyn PageSource,
     out: &Sender<Msg>,
@@ -341,9 +345,8 @@ fn render_view(src: &dyn PageSource, req: ViewRequest) -> Result<RenderedPage> {
 
     let viewport = viewport_for(pw, ph, out_w, out_h, zoom, center);
     let mut rgba = src.render(req.page, viewport, out_w, out_h)?;
-    if src.needs_letterbox() {
-        fill_letterbox(&mut rgba, out_w, out_h, viewport, pw, ph);
-    }
+    // Sources paint the whole bitmap as page, so mark what lies outside it.
+    fill_letterbox(&mut rgba, out_w, out_h, viewport, pw, ph);
     Ok(RenderedPage {
         page: req.page,
         rgba,
@@ -359,7 +362,72 @@ fn render_view(src: &dyn PageSource, req: ViewRequest) -> Result<RenderedPage> {
     })
 }
 
+/// Open a document and draw one page of it, centered at `zoom`, on the calling thread (`--render`).
+pub fn render_once(path: &Path, page: usize, zoom: u32, out_w: u32, out_h: u32) -> Result<Vec<u8>> {
+    let src = open(path)?;
+    let pages = src.page_count();
+    if page >= pages {
+        bail!("page out of range: {} (of {} total pages)", page + 1, pages);
+    }
+    let req = ViewRequest {
+        page,
+        zoom,
+        center: None,
+        fit: None,
+        out_w,
+        out_h,
+        mtime: SystemTime::UNIX_EPOCH,
+        cacheable: false,
+    };
+    Ok(render_view(src.as_ref(), req)?.rgba)
+}
+
 fn open(path: &Path) -> Result<Box<dyn PageSource>> {
+    let ext = crate::extension(path);
+    if crate::raster::is_raster_ext(&ext) {
+        return Ok(Box::new(crate::raster::RasterSource::open(path)?));
+    }
+    #[cfg(feature = "html")]
+    if crate::html::is_html_ext(&ext) {
+        return Ok(Box::new(crate::html::HtmlSource::open(path, crate::html_css_path().as_deref())?));
+    }
     let doc = vecview_pdf::Pdf::open(path).context("cannot open PDF")?;
     Ok(Box::new(PdfSource { doc }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reload posts the reopen and the redraw back to back, and the worker often takes both off
+    /// the channel at once. The redraw must survive, or the screen keeps the old edition.
+    #[test]
+    fn redraw_posted_with_a_reopen_is_kept() {
+        let file = std::env::temp_dir().join(format!("vv-reopen-{}.png", std::process::id()));
+        image::RgbImage::new(4, 4).save(&file).unwrap();
+        let req = ViewRequest {
+            page: 0,
+            zoom: 100,
+            center: None,
+            fit: None,
+            out_w: 4,
+            out_h: 4,
+            mtime: SystemTime::UNIX_EPOCH,
+            cacheable: false,
+        };
+        let (tx, rx) = mpsc::channel();
+        let (out, results) = mpsc::channel();
+        tx.send(Job::View { req, for_display: true, seq: 1 }).unwrap();
+        tx.send(Job::Reopen).unwrap();
+        tx.send(Job::View { req, for_display: true, seq: 2 }).unwrap();
+        drop(tx);
+        run(file.clone(), rx, out);
+        std::fs::remove_file(&file).unwrap();
+
+        let drawn: Vec<u64> = results
+            .iter()
+            .filter_map(|m| if let Msg::Rendered(p) = m { Some(p.seq) } else { None })
+            .collect();
+        assert_eq!(drawn, [2]);
+    }
 }

@@ -3,15 +3,15 @@
 //! `vecview <FILE>` displays SVG / Typst / PDF as vector graphics inside the terminal. For Typst
 //! (`.typ`), it launches `typst watch` internally to generate SVG, then watches that SVG and
 //! live-redraws. For PDF (`.pdf`), it rasterizes directly at the display resolution with `pdfium`,
-//! watches the source PDF, and reopens it on every save. In all cases this gives a no-browser,
-//! fully-in-terminal preview.
+//! watches the source PDF, and reopens it on every save. HTML, PNG and JPEG go the same way with
+//! their own engines. In all cases this gives a no-browser, fully-in-terminal preview.
 //!
 //! When launched in a terminal (TTY) it runs in interactive mode, with keys for zoom, page
 //! navigation, and quitting.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -27,6 +27,9 @@ use vecview_output::{cell_px, detect_backend};
 use vecview_renderer::Renderer;
 use vecview_svg::SvgDocument;
 
+#[cfg(feature = "html")]
+mod html;
+mod raster;
 mod render_worker;
 
 use render_worker::{RenderWorker, RenderedPage, ViewRequest};
@@ -43,8 +46,9 @@ enum Msg {
     Mouse(MouseEvent),
     /// A page finished rasterizing on the render worker.
     Rendered(Box<RenderedPage>),
-    /// The worker opened (or reopened) the document and reports its page count.
-    Opened { pages: usize },
+    /// The worker opened (or reopened) the document and reports its page count, and the other files
+    /// it is made of.
+    Opened { pages: usize, deps: Vec<PathBuf> },
     /// A page's text layer, for copy mode.
     Text { page: usize, glyphs: Vec<vecview_pdf::Glyph> },
     /// The worker failed; shown in the status line rather than aborting the session.
@@ -54,7 +58,38 @@ enum Msg {
     Typst(String),
 }
 
-/// Display source. SVG/Typst use per-page SVG files; PDF is drawn directly by pdfium.
+/// The file's extension in lowercase, or an empty string.
+fn extension(path: &Path) -> String {
+    path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
+}
+
+/// Whether files with this extension are opened and drawn by the render worker.
+fn opens_on_worker(ext: &str) -> bool {
+    !worker_engine(ext).is_empty()
+}
+
+/// What draws files with this extension on the render worker. Empty for the ones it doesn't handle.
+fn worker_engine(ext: &str) -> &'static str {
+    #[cfg(feature = "html")]
+    if html::is_html_ext(ext) {
+        return "blitz";
+    }
+    if raster::is_raster_ext(ext) {
+        return "image";
+    }
+    if ext == "pdf" {
+        return "pdfium";
+    }
+    ""
+}
+
+fn unsupported(ext: &str) -> String {
+    let html = if cfg!(feature = "html") { " / html" } else { "" };
+    format!("unsupported extension: .{ext} (supported: svg / typ / md / pdf / png / jpg{html})")
+}
+
+/// Display source. SVG/Typst use per-page SVG files drawn by the GPU renderer; everything else is a
+/// document the render worker opens and draws.
 #[derive(Clone)]
 enum Source {
     /// A single SVG file.
@@ -63,39 +98,40 @@ enum Source {
     /// `tag` is process-specific (PID). Opening the same document in multiple instances avoids
     /// output-path collisions, so instances don't fight over or delete each other's files.
     Typst { dir: PathBuf, stem: String, tag: u32 },
-    /// PDF (rasterized directly by pdfium; holds no file, the document is kept on the main side).
-    /// Watches the source PDF and reopens it on every save.
-    Pdf { pdf: PathBuf },
+    /// PDF, PNG/JPEG or HTML: opened and drawn by the render worker, reopened on every save.
+    /// `deps` are the other files the document is made of (an HTML page's stylesheets and images);
+    /// it is shared with the file watcher, which has to recognize them.
+    Worker { file: PathBuf, deps: Arc<Mutex<Vec<PathBuf>>> },
 }
 
 impl Source {
-    /// SVG path for page `idx` (0-based) (SVG/Typst only; unused for PDF since it isn't file-based).
+    /// SVG path for page `idx` (0-based) (SVG/Typst only; for worker documents, the document itself).
     fn page_path(&self, idx: usize) -> PathBuf {
         match self {
             Source::Svg(p) => p.clone(),
             Source::Typst { dir, stem, tag } => {
                 dir.join(format!("vecview-{stem}-{tag}-{}.svg", idx + 1))
             }
-            Source::Pdf { pdf } => pdf.clone(),
+            Source::Worker { file, .. } => file.clone(),
         }
     }
 
-    /// SVG=1, Typst=number of sequential files. PDF uses pdfium's page count, handled in
+    /// SVG=1, Typst=number of sequential files. Worker documents report theirs, handled in
     /// [`current_page_count`].
     fn page_count(&self) -> usize {
         match self {
-            Source::Svg(_) | Source::Pdf { .. } => 1,
+            Source::Svg(_) | Source::Worker { .. } => 1,
             Source::Typst { dir, stem, tag } => typst_page_count(dir, stem, *tag),
         }
     }
 
-    /// The directory to watch. For Typst, the output directory; for PDF/SVG, the directory holding
+    /// The directory to watch. For Typst, the output directory; otherwise, the directory holding
     /// the source file.
     fn watch_dir(&self) -> PathBuf {
         let base = match self {
             Source::Svg(p) => p.parent().map(Path::to_path_buf),
             Source::Typst { dir, .. } => Some(dir.clone()),
-            Source::Pdf { pdf } => pdf.parent().map(Path::to_path_buf),
+            Source::Worker { file, .. } => file.parent().map(Path::to_path_buf),
         };
         base.filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| PathBuf::from("."))
@@ -119,11 +155,14 @@ impl Source {
         }
     }
 
-    /// Whether the changed path is something this source watches (a page file, or the source PDF).
+    /// Whether the changed path is something this source watches (a page file, or the document and
+    /// its parts).
     fn owns(&self, path: &Path) -> bool {
         match self {
             Source::Svg(p) => path == p,
-            Source::Pdf { pdf } => path == pdf,
+            Source::Worker { file, deps } => {
+                path == file || deps.lock().unwrap().iter().any(|d| d == path)
+            }
             Source::Typst { dir, stem, tag } => {
                 path.parent() == Some(dir.as_path())
                     && path
@@ -189,20 +228,20 @@ fn prune_stale_typst_pages(dir: &Path, stem: &str, tag: u32) {
     }
 }
 
-/// The current page count. For PDF, the value from the open pdfium document; for SVG/Typst,
+/// The current page count. For worker documents, the value the worker reported; for SVG/Typst,
 /// [`Source::page_count`].
-fn current_page_count(source: &Source, pdf_pages: usize) -> usize {
+fn current_page_count(source: &Source, doc_pages: usize) -> usize {
     match source {
         // Reported by the render worker as `Msg::Opened`; the main thread never opens the document.
-        Source::Pdf { .. } => pdf_pages,
+        Source::Worker { .. } => doc_pages,
         other => other.page_count(),
     }
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "vv", version, about = "vecview - display vector graphics in the terminal")]
+#[command(name = "vv", version, about = "vecview - display documents in the terminal at full quality")]
 struct Args {
-    /// File to display (SVG / Typst .typ / PDF).
+    /// File to display (SVG / Typst .typ / Markdown .md / PDF / HTML / PNG / JPEG).
     file: PathBuf,
 
     /// Initial zoom factor (%).
@@ -278,12 +317,7 @@ fn main() -> Result<()> {
         return render_headless(&args);
     }
 
-    let ext = args
-        .file
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let ext = extension(&args.file);
 
     // PDF export mode (--pdf): compile Typst/Markdown to PDF and exit, no terminal/interaction.
     if args.pdf {
@@ -300,11 +334,11 @@ fn main() -> Result<()> {
     // double-application-of-transform bug on nested <use>). The document itself lives on the render
     // worker's thread and is never touched from here — see `render_worker` for why that matters.
     // The page count arrives as `Msg::Opened` once the worker has it.
-    let mut pdf_pages: usize = 1;
+    let mut doc_pages: usize = 1;
     // The mtime of the PDF as last loaded. pdfium keeps the file open, so a render's read bumps the
     // atime and re-fires notify; this lets the reload path skip reopening when the file didn't
     // actually change, breaking that self-trigger loop (mirrors the SVG/Typst mtime guard).
-    let mut pdf_mtime: Option<SystemTime> = None;
+    let mut doc_mtime: Option<SystemTime> = None;
 
     // Typst launches `typst watch` to generate SVG. SVG is watched as-is.
     let (source, mut child) = match ext.as_str() {
@@ -320,18 +354,18 @@ fn main() -> Result<()> {
             let canonical = std::fs::canonicalize(&args.file).unwrap_or_else(|_| args.file.clone());
             (Source::Svg(canonical), None)
         }
-        "pdf" => {
-            let canonical = std::fs::canonicalize(&args.file).unwrap_or_else(|_| args.file.clone());
-            pdf_mtime = mtime_of(&canonical);
-            (Source::Pdf { pdf: canonical }, None)
+        e if opens_on_worker(e) => {
+            let file = std::fs::canonicalize(&args.file).unwrap_or_else(|_| args.file.clone());
+            doc_mtime = mtime_of(&file);
+            (Source::Worker { file, deps: Arc::default() }, None)
         }
-        other => bail!("unsupported extension: .{other} (only svg / typ / pdf are supported)"),
+        other => bail!("{}", unsupported(other)),
     };
 
     let backend = detect_backend(backend_choice.as_deref());
-    // The GPU renderer is used only for SVG/Typst vector drawing. PDF is drawn by pdfium, so we
-    // don't initialize it.
-    let renderer = if matches!(source, Source::Pdf { .. }) {
+    // The GPU renderer is used only for SVG/Typst vector drawing, so don't initialize it for
+    // documents the worker draws.
+    let renderer = if matches!(source, Source::Worker { .. }) {
         None
     } else {
         Some(Renderer::new().context("renderer initialization")?)
@@ -342,7 +376,7 @@ fn main() -> Result<()> {
         renderer
             .as_ref()
             .map(|r| format!("GPU={}", r.adapter_info))
-            .unwrap_or_else(|| "engine=pdfium".to_string()),
+            .unwrap_or_else(|| format!("engine={}", worker_engine(&ext))),
         source.watch_dir().display()
     );
     // Build the key bindings from the config file plus defaults.
@@ -382,10 +416,10 @@ fn main() -> Result<()> {
     })
     .context("Ctrl-C handler setup")?;
 
-    // PDF rasterization runs on its own thread. Started only for PDF, and once it exists it is the
+    // PDF, image and HTML rendering runs on its own thread. Once it exists it is the
     // only thing in the process permitted to touch pdfium (see `render_worker`).
     let mut worker = match &source {
-        Source::Pdf { pdf } => Some(RenderWorker::spawn(pdf.clone(), tx.clone())),
+        Source::Worker { file, .. } => Some(RenderWorker::spawn(file.clone(), tx.clone())),
         _ => None,
     };
     // Ordinal of the display request in flight, so a frame overtaken by a newer request is dropped
@@ -491,7 +525,7 @@ fn main() -> Result<()> {
     // For PDF the first frame is still rasterizing on the worker, so the startup figure is reported
     // when it actually reaches the screen (see the `Msg::Rendered` arm), not here.
     let mut startup_at = Some(t_start);
-    if !matches!(source, Source::Pdf { .. }) {
+    if !matches!(source, Source::Worker { .. }) {
         report_startup(&mut startup_at);
     }
 
@@ -594,7 +628,7 @@ fn main() -> Result<()> {
         let mut overlay_only = false; // Only the copy-mode caret/selection changed = lightweight redraw reusing the base image.
         let mut help_changed = false; // Help visibility was toggled.
 
-        let pages = current_page_count(&source, pdf_pages);
+        let pages = current_page_count(&source, doc_pages);
         // Whether this iteration woke on a message rather than on the wait deadline. The idle
         // prefetch below only runs on a timeout, i.e. once input has actually stopped.
         let had_input = !msgs.is_empty();
@@ -795,13 +829,29 @@ fn main() -> Result<()> {
                         pending_prefetch = true;
                     }
                 }
-                Msg::Opened { pages } => {
-                    pdf_pages = pages;
+                Msg::Opened { pages, deps: found } => {
+                    doc_pages = pages;
+                    if let Source::Worker { deps, .. } = &source {
+                        // The document's other files may live elsewhere. A directory that doesn't
+                        // exist can't be watched, and that is fine.
+                        for dir in found.iter().filter_map(|f| f.parent()) {
+                            if dir != source.watch_dir() {
+                                let _ = debouncer.watch(dir, RecursiveMode::NonRecursive);
+                            }
+                        }
+                        let known = std::mem::replace(&mut *deps.lock().unwrap(), found.clone());
+                        // New ones count toward the document's mtime from now on; note the new
+                        // value so that their joining doesn't look like a change. With the same
+                        // set, leave it: a save during the reload must still be noticed.
+                        if known != found {
+                            doc_mtime = page_mtime(&source, 0);
+                        }
+                    }
                     // Only a reopen that left the view past the end of a now-shorter document needs
                     // a redraw. Flagging one unconditionally would repeat the very first page: the
                     // initial draw has already asked for it by the time this arrives.
-                    if state.page >= pdf_pages {
-                        state.page = pdf_pages.saturating_sub(1);
+                    if state.page >= doc_pages {
+                        state.page = doc_pages.saturating_sub(1);
                         state.center = None;
                         dirty = true;
                     }
@@ -852,14 +902,14 @@ fn main() -> Result<()> {
         }
 
         if reload {
-            if let Source::Pdf { pdf } = &source {
+            if let Source::Worker { .. } = &source {
                 // Reopen only when the file's mtime actually changed. pdfium holds the file open, so
                 // rendering bumps its atime and re-fires notify; without this guard the reopen +
                 // redraw would self-trigger endlessly (pegging a core) after any regeneration of the
                 // PDF. mtime is unchanged by our own reads, so the spurious reloads are skipped here.
-                let current = mtime_of(pdf);
-                if current.is_some() && current != pdf_mtime {
-                    pdf_mtime = current;
+                let current = page_mtime(&source, 0);
+                if current.is_some() && current != doc_mtime {
+                    doc_mtime = current;
                     // The worker owns the document, so it does the reopening and reports the new
                     // page count as `Msg::Opened` (which also clamps the current page). Frames
                     // rendered from the old edition are keyed by the old mtime, so they can't be
@@ -880,7 +930,7 @@ fn main() -> Result<()> {
                 }
                 // If the edition shrank and the page number exceeds the current count, clamp it
                 // (same as on the PDF side).
-                let pc = current_page_count(&source, pdf_pages);
+                let pc = current_page_count(&source, doc_pages);
                 if state.page >= pc {
                     state.page = pc - 1;
                     state.center = None;
@@ -1376,6 +1426,12 @@ fn config_path() -> Option<PathBuf> {
     Some(base.join("vecview").join("config.toml"))
 }
 
+/// The reader's own stylesheet for HTML pages: `html.css` beside the config file.
+#[cfg(feature = "html")]
+fn html_css_path() -> Option<PathBuf> {
+    Some(config_path()?.with_file_name("html.css"))
+}
+
 /// Config entries that back an environment variable: (section, key, env var). These are the
 /// rendering/terminal knobs; `[keys]` is handled separately by `read_key_overrides`.
 const CONFIG_ENV: &[(&str, &str, &str)] = &[
@@ -1383,6 +1439,7 @@ const CONFIG_ENV: &[(&str, &str, &str)] = &[
     ("render", "scale", "VECVIEW_SCALE"),
     ("render", "aa_ss", "VECVIEW_AA_SS"),
     ("render", "md_page", "VECVIEW_MD_PAGE"),
+    ("render", "html_width", "VECVIEW_HTML_WIDTH"),
     ("render", "pdfium_lib", "VECVIEW_PDFIUM_LIB"),
     ("terminal", "cell_px", "VECVIEW_CELL_PX"),
     ("terminal", "min_frame_ms", "VECVIEW_MIN_FRAME_MS"),
@@ -1696,7 +1753,7 @@ fn build_text_layer(
     match source {
         // The PDF path doesn't come through here: its document lives on the render worker, so the
         // caller asks that thread for the text layer and receives it as `Msg::Text`.
-        Source::Pdf { .. } => bail!("the PDF text layer is served by the render worker"),
+        Source::Worker { .. } => bail!("the text layer is served by the render worker"),
         Source::Typst { dir, stem, tag } => {
             // Typst SVG outlines glyphs into paths and carries no characters, so compile the same
             // .typ to PDF as well and use its characters + coordinates (pt dimensions match the
@@ -2004,11 +2061,14 @@ impl FrameCache {
     }
 }
 
-/// The mtime that keys the cache for a page: the per-page SVG file for SVG/Typst, or the source PDF
-/// file for PDF (pdfium renders every page from the one in-memory document).
+/// The mtime that keys the cache for a page: the per-page SVG file for SVG/Typst, or for a worker
+/// document (one file for all pages) the latest of its file and the files it is made of.
 fn page_mtime(source: &Source, page: usize) -> Option<SystemTime> {
     match source {
-        Source::Pdf { pdf } => mtime_of(pdf),
+        Source::Worker { file, deps } => {
+            let deps = deps.lock().unwrap();
+            std::iter::once(file).chain(deps.iter()).filter_map(|f| mtime_of(f)).max()
+        }
         _ => mtime_of(&source.page_path(page)),
     }
 }
@@ -2166,7 +2226,7 @@ fn render_current(
         .is_some()
         .then(std::time::Instant::now);
     let (out_w, out_h) = available_area(backend.name(), state.scale);
-    let is_pdf = matches!(source, Source::Pdf { .. });
+    let on_worker = matches!(source, Source::Worker { .. });
     // A fresh, page-centered render is fully determined by the cache key. Panning/zoom-in-progress
     // (center set) and a pending fit depend on extra state, so they bypass the cache.
     //
@@ -2189,7 +2249,7 @@ fn render_current(
                 match backend.display(&frame.rgba, frame.out_w, frame.out_h) {
                     // Match the live SVG/Typst path, which records the drawn (page, mtime); PDF
                     // leaves last_render untouched.
-                    Ok(()) if !is_pdf => *last_render = Some((state.page, mt)),
+                    Ok(()) if !on_worker => *last_render = Some((state.page, mt)),
                     Ok(()) => {}
                     Err(e) => eprintln!("vecview: render error: {e:#}"),
                 }
@@ -2250,7 +2310,7 @@ fn render_current(
     // Cache miss (or a non-cacheable view). PDF is handed to the worker and drawn when the frame
     // comes back as `Msg::Rendered`; the point of the worker is that this returns immediately and
     // the loop stays free to read input while the page rasterizes.
-    if is_pdf {
+    if on_worker {
         let Some(w) = worker else { return };
         *display_seq = w.show(ViewRequest {
             page: state.page,
@@ -2419,40 +2479,20 @@ fn render_headless(args: &Args) -> Result<()> {
     let zoom = args.zoom.clamp(ZOOM_MIN, ZOOM_MAX);
     let page_idx = args.page.saturating_sub(1);
 
-    let ext = args
-        .file
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let ext = extension(&args.file);
     let rgba = match ext.as_str() {
-        "pdf" => render_pdf_headless(&args.file, page_idx, out_w, out_h, zoom)?,
+        e if opens_on_worker(e) => {
+            render_worker::render_once(&args.file, page_idx, zoom, out_w, out_h)?
+        }
         "svg" => {
             let renderer = Renderer::new().context("renderer initialization")?;
             render_svg_file(&args.file, &renderer, out_w, out_h, zoom)?
         }
         "typ" => render_typ_headless(&args.file, page_idx, out_w, out_h, zoom)?,
         "md" | "markdown" => render_md_headless(&args.file, page_idx, out_w, out_h, zoom)?,
-        other => bail!(
-            "unsupported extension: .{other} (only svg / typ / md / markdown / pdf are supported)"
-        ),
+        other => bail!("{}", unsupported(other)),
     };
     write_png(&rgba, out_w, out_h, output)
-}
-
-/// Headlessly rasterize one page of a PDF at the viewport (page center, given zoom).
-fn render_pdf_headless(file: &Path, page: usize, out_w: u32, out_h: u32, zoom: u32) -> Result<Vec<u8>> {
-    let pdf = vecview_pdf::Pdf::open(file).context("cannot open PDF")?;
-    let pages = pdf.page_count();
-    if page >= pages {
-        bail!("page out of range: {} (of {} total pages)", page + 1, pages);
-    }
-    let (pw, ph) = pdf.page_size(page)?;
-    let (pw, ph) = (pw.max(1.0), ph.max(1.0));
-    let viewport = viewport_for(pw, ph, out_w, out_h, zoom, (pw / 2.0, ph / 2.0));
-    let mut rgba = pdf.render(page, viewport, out_w, out_h)?;
-    fill_letterbox(&mut rgba, out_w, out_h, viewport, pw, ph);
-    Ok(rgba)
 }
 
 /// Headlessly run a one-shot Typst compile (`typst compile`) to generate SVG and draw the
