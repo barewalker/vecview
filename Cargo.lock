@@ -4209,6 +4209,7 @@ dependencies = [
  "data-url",
  "encoding_rs",
  "fast_image_resize",
+ "fontique",
  "icy_sixel",
  "image",
  "kurbo",

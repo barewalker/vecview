@@ -43,6 +43,9 @@ kurbo = { version = "0.13", optional = true }
 peniko = { version = "0.6", optional = true }
 encoding_rs = { version = "0.8", optional = true }
 data-url = { version = "0.3", optional = true }
+# Only to switch its feature on: load libfontconfig at run time instead of linking to it, so that
+# neither building nor displaying other formats needs it installed.
+fontique = { version = "0.14", default-features = false, features = ["fontconfig-dlopen"], optional = true }
 
 [dev-dependencies]
 icy_sixel = "0.5.0"
@@ -55,6 +58,7 @@ default = ["html"]
 html = [
     "dep:blitz-dom", "dep:blitz-html", "dep:blitz-paint", "dep:blitz-traits", "dep:anyrender",
     "dep:anyrender_vello_cpu", "dep:kurbo", "dep:peniko", "dep:encoding_rs", "dep:data-url",
+    "dep:fontique",
 ]
 # Pass through to vecview-pdf: embed libpdfium in the binary so `cargo install vecview
 # --features bundled` needs nothing fetched by hand. See that crate for why it is opt-in.

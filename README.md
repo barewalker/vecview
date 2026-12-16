@@ -146,6 +146,9 @@ table { border-collapse: collapse; }
 th, td { border: 1px solid #999; padding: 4px 12px; }
 ```
 
+Text uses the fonts installed on your system, found through `libfontconfig` (present on
+practically every desktop Linux; `apt install fontconfig` adds it to a minimal one).
+
 HTML support accounts for most of the build time and about half of the binary. To leave
 it out, build with `--no-default-features`.
 

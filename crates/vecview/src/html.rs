@@ -19,6 +19,7 @@ use blitz_dom::{DocumentConfig, Node, NodeId, UserAgentStylesheet};
 use blitz_html::HtmlDocument;
 use blitz_traits::net::{NetHandler, NetProvider, Request, Url};
 use blitz_traits::shell::{ColorScheme, Viewport};
+use fontique as _; // Named in Cargo.toml for its feature alone.
 use kurbo::{Affine, Rect};
 use peniko::{Color, Fill};
 use vecview_pdf::Glyph;
@@ -97,6 +98,10 @@ impl HtmlSource {
             let w = size.width.max(over.x1 as f32).clamp(1.0, layout_width as f32 * 4.0);
             (w.ceil(), size.height.max(over.y1 as f32).max(1.0).ceil())
         };
+
+        if text_is_invisible(&doc) {
+            bail!("no usable font found (HTML needs libfontconfig and at least one font installed)");
+        }
 
         let mut scene = Scene::new();
         blitz_paint::paint_scene(&mut scene, &mut doc, 1.0, width as u32, height as u32, 0, 0);
@@ -320,6 +325,19 @@ fn inline_text(node: &Node) -> Option<(&blitz_dom::node::TextLayout, f32, f32)> 
     let x = origin.x + l.border.left + l.padding.left + text.content_box_subpixel_offset.x;
     let y = origin.y + l.border.top + l.padding.top + text.content_box_subpixel_offset.y + text.block_offset;
     Some((text, x, y))
+}
+
+/// Whether the document has text but none of it takes up any room, which is what laying it out
+/// without any font amounts to. Showing that as a blank page would explain nothing.
+fn text_is_invisible(doc: &HtmlDocument) -> bool {
+    let (mut any, mut visible) = (false, false);
+    for_each_node(doc, &mut |node| {
+        if let Some((text, ..)) = inline_text(node) {
+            any |= !text.text.trim().is_empty();
+            visible |= text.layout.lines().any(|l| l.metrics().advance > 0.0);
+        }
+    });
+    any && !visible
 }
 
 /// The boxes a page break should not cut through: lines of text, and images.
