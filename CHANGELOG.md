@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-18
+
 ### Added
 
 - **PNG and JPEG images.** Transparency is shown on white, and the orientation
@@ -18,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Build with `--no-default-features` to leave HTML out.
 - **`~/.config/vecview/html.css`**, your own default style for HTML files. Whatever
   the page itself specifies takes precedence.
+- The license notices of everything inside the prebuilt binary, attached to the
+  release as `THIRD-PARTY-LICENSES.txt`.
+
+### Changed
+
+- Building needs Rust 1.96 or newer.
 
 ### Fixed
 
@@ -154,6 +162,7 @@ Initial release. Displays SVG, Typst, and PDF in the terminal at vector quality,
 with live reload, zoom and pan, page navigation, and text selection. Output via
 kitty graphics, Sixel, or the Linux framebuffer.
 
+[0.3.0]: https://github.com/barewalker/vecview/compare/v0.2.4...v0.3.0
 [0.2.4]: https://github.com/barewalker/vecview/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/barewalker/vecview/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/barewalker/vecview/compare/v0.2.1...v0.2.2

@@ -10,7 +10,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
-vecview-core = { path = "../vecview-core", version = "0.2.4" }
+vecview-core = { path = "../vecview-core", version = "0.3.0" }
 usvg.workspace = true
 image = "0.25"
 regex = "1"

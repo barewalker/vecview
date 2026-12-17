@@ -4193,7 +4193,7 @@ dependencies = [
 
 [[package]]
 name = "vecview"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "anyrender",
@@ -4226,14 +4226,14 @@ dependencies = [
 
 [[package]]
 name = "vecview-core"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "anyhow",
 ]
 
 [[package]]
 name = "vecview-output"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4247,7 +4247,7 @@ dependencies = [
 
 [[package]]
 name = "vecview-pdf"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "pdfium-bundled",
@@ -4256,7 +4256,7 @@ dependencies = [
 
 [[package]]
 name = "vecview-renderer"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -4268,7 +4268,7 @@ dependencies = [
 
 [[package]]
 name = "vecview-svg"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

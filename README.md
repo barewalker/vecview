@@ -66,9 +66,9 @@ cargo install --path crates/vecview
 ```
 
 Prebuilt Linux x86_64 binaries are attached to the
-[GitHub Releases](https://github.com/barewalker/vecview/releases) (from 0.2.4 on; 0.1.0
-also has one). They are built against glibc 2.35, so they run on Ubuntu 22.04 and
-later, including WSL, and they embed libpdfium. If you'd rather not build it yourself:
+[GitHub Releases](https://github.com/barewalker/vecview/releases) (from 0.2.4
+on). They are built against glibc 2.35, so they run on Ubuntu 22.04 and later, including
+WSL, and they embed libpdfium. If you'd rather not build it yourself:
 
 ```bash
 chmod +x vv-x86_64-linux-gnu
@@ -411,3 +411,6 @@ untested.
 ## License
 
 Apache License 2.0 — see [LICENSE](LICENSE) for details. Copyright 2026 barewalker.
+
+The prebuilt binaries also contain third-party software; its license notices are in
+`THIRD-PARTY-LICENSES.txt`, attached to the same release (from 0.3.0 on).
