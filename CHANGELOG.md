@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Copy mode now works for Markdown. It used to fail because the `.md` file itself was handed
   to typst.
+- Editing a page in the middle of a Typst or Markdown document no longer drops the pages after
+  it. typst rewrites only the pages that changed, and vecview took the untouched later pages for
+  leftovers of an older version and deleted them. The page files now carry the page count in
+  their names, which tells the current version apart.
 
 ### Documentation
 

@@ -11,6 +11,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -98,10 +99,12 @@ fn unsupported(ext: &str) -> String {
 enum Source {
     /// A single SVG file.
     Svg(PathBuf),
-    /// Typst (`typst watch` emits `vecview-<stem>-<tag>-<p>.svg`, one file per page).
+    /// Typst (`typst watch` emits `vecview-<stem>-<tag>-<p>-of-<total>.svg`, one file per page).
     /// `tag` is process-specific (PID). Opening the same document in multiple instances avoids
     /// output-path collisions, so instances don't fight over or delete each other's files.
-    Typst { dir: PathBuf, stem: String, tag: u32 },
+    /// `total` is the page count of the current edition (0 until the first compile lands); see
+    /// [`typst_current_total`].
+    Typst { dir: PathBuf, stem: String, tag: u32, total: Arc<AtomicUsize> },
     /// PDF, PNG/JPEG or HTML: opened and drawn by the render worker, reopened on every save.
     /// `deps` are the other files the document is made of (an HTML page's stylesheets and images);
     /// it is shared with the file watcher, which has to recognize them.
@@ -113,19 +116,44 @@ impl Source {
     fn page_path(&self, idx: usize) -> PathBuf {
         match self {
             Source::Svg(p) => p.clone(),
-            Source::Typst { dir, stem, tag } => {
-                dir.join(format!("vecview-{stem}-{tag}-{}.svg", idx + 1))
+            Source::Typst { dir, stem, tag, .. } => {
+                let total = self.page_count();
+                dir.join(format!("vecview-{stem}-{tag}-{}-of-{total}.svg", idx + 1))
             }
             Source::Worker { file, .. } => file.clone(),
         }
     }
 
-    /// SVG=1, Typst=number of sequential files. Worker documents report theirs, handled in
+    /// SVG=1, Typst=the current edition's page count. Worker documents report theirs, handled in
     /// [`current_page_count`].
     fn page_count(&self) -> usize {
         match self {
             Source::Svg(_) | Source::Worker { .. } => 1,
-            Source::Typst { dir, stem, tag } => typst_page_count(dir, stem, *tag),
+            Source::Typst { total, .. } => {
+                // Until the first compile has been seen, look on every call (cheap, and brief).
+                if total.load(Ordering::Relaxed) == 0 {
+                    self.refresh_typst_pages();
+                }
+                total.load(Ordering::Relaxed).max(1)
+            }
+        }
+    }
+
+    /// Typst only: take the newest edition's page count from the page-file names and delete the
+    /// page files of every other edition. Call it once compilation has settled (a debounced
+    /// reload), so an edition that is still being written is never mistaken for a stale one.
+    fn refresh_typst_pages(&self) {
+        let Source::Typst { dir, stem, tag, total } = self else {
+            return;
+        };
+        let Some(current) = typst_current_total(dir, stem, *tag) else {
+            return;
+        };
+        total.store(current, Ordering::Relaxed);
+        for (path, t) in typst_page_files(dir, stem, *tag) {
+            if t != current {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
 
@@ -145,7 +173,7 @@ impl Source {
     /// the PID, files belonging to other instances (including other processes viewing the same
     /// document) are never deleted.
     fn cleanup(&self) {
-        if let Source::Typst { dir, stem, tag } = self {
+        if let Source::Typst { dir, stem, tag, .. } = self {
             let prefix = format!("vecview-{stem}-{tag}-");
             if let Ok(rd) = std::fs::read_dir(dir) {
                 for entry in rd.flatten() {
@@ -167,7 +195,7 @@ impl Source {
             Source::Worker { file, deps } => {
                 path == file || deps.lock().unwrap().iter().any(|d| d == path)
             }
-            Source::Typst { dir, stem, tag } => {
+            Source::Typst { dir, stem, tag, .. } => {
                 path.parent() == Some(dir.as_path())
                     && path
                         .file_name()
@@ -181,55 +209,35 @@ impl Source {
     }
 }
 
-/// Typst's current page count = number of sequential page SVGs that exist. We don't decide based
-/// on mtime (hitting the brief moment when a page is being written during compilation would
-/// misjudge a current page as stale, dropping the page count and making the display vanish — a
-/// race). Removal of old pages left behind when the edition shrinks is handled safely after
-/// compilation finishes by [`prune_stale_typst_pages`].
-fn typst_page_count(dir: &Path, stem: &str, tag: u32) -> usize {
-    let mut n = 0;
-    while dir
-        .join(format!("vecview-{stem}-{tag}-{}.svg", n + 1))
-        .exists()
-    {
-        n += 1;
-    }
-    n.max(1)
+/// This instance's Typst page files in `dir`, as (path, total) where `total` is the page count of
+/// the edition the file belongs to (`vecview-<stem>-<tag>-<p>-of-<total>.svg`).
+fn typst_page_files(dir: &Path, stem: &str, tag: u32) -> Vec<(PathBuf, usize)> {
+    let prefix = format!("vecview-{stem}-{tag}-");
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    rd.flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let rest = name.to_str()?.strip_prefix(&prefix)?.strip_suffix(".svg")?;
+            let (p, t) = rest.split_once("-of-")?;
+            p.parse::<usize>().ok()?;
+            Some((e.path(), t.parse().ok()?))
+        })
+        .collect()
 }
 
-/// Delete trailing page SVGs from this instance left behind when the edition shrinks. Since typst
-/// writes all current pages within a few dozen ms in a single compilation, the current pages form
-/// a dense cluster at the latest mtime. Scanning from the end, only the contiguous run that is
-/// clearly older than the latest mtime (beyond `margin`) is treated as leftover and removed. This
-/// is meant to be called after compilation finishes (on a debounced Reload), so it won't
-/// mistakenly delete a current page that's still being written.
-fn prune_stale_typst_pages(dir: &Path, stem: &str, tag: u32) {
-    let mut entries: Vec<(PathBuf, SystemTime)> = Vec::new();
-    let mut n = 0;
-    loop {
-        let p = dir.join(format!("vecview-{stem}-{tag}-{}.svg", n + 1));
-        match std::fs::metadata(&p).and_then(|m| m.modified()) {
-            Ok(t) => {
-                entries.push((p, t));
-                n += 1;
-            }
-            Err(_) => break,
-        }
-    }
-    let Some(latest) = entries.iter().map(|(_, t)| *t).max() else {
-        return;
-    };
-    let margin = Duration::from_secs(1);
-    // From the end (high page numbers), delete only files older than `latest` by more than
-    // `margin`, stopping once we reach the newer cluster (never touching the current pages near
-    // the front). Leftovers are always a contiguous run at the end.
-    for (path, t) in entries.iter().rev() {
-        let stale = latest.duration_since(*t).map(|d| d > margin).unwrap_or(false);
-        if !stale {
-            break;
-        }
-        let _ = std::fs::remove_file(path);
-    }
+/// The page count of the newest edition among this instance's page files, or None before the first
+/// compile. typst only rewrites the pages whose content changed, so within an edition the files'
+/// mtimes differ and can't tell which pages are current. The page count in the name can: a new page
+/// count means new file names, and typst then writes every page of the edition. So the edition
+/// holding the most recently written file is the current one, and its total is the page count.
+fn typst_current_total(dir: &Path, stem: &str, tag: u32) -> Option<usize> {
+    typst_page_files(dir, stem, tag)
+        .into_iter()
+        .filter_map(|(p, t)| Some((std::fs::metadata(&p).and_then(|m| m.modified()).ok()?, t)))
+        .max()
+        .map(|(_, t)| t)
 }
 
 /// The current page count. For worker documents, the value the worker reported; for SVG/Typst,
@@ -1024,12 +1032,9 @@ fn main() -> Result<()> {
                     dirty = true;
                 }
             } else {
-                // We're past compilation (debounced), so it's safe here to delete old trailing
-                // pages left behind when the edition shrank (we're not mid-write, so current pages
-                // aren't deleted).
-                if let Source::Typst { dir, stem, tag } = &source {
-                    prune_stale_typst_pages(dir, stem, *tag);
-                }
+                // We're past compilation (debounced), so it's safe here to take the new page count
+                // and delete the previous edition's pages (we're not mid-write).
+                source.refresh_typst_pages();
                 // If the edition shrank and the page number exceeds the current count, clamp it
                 // (same as on the PDF side).
                 let pc = current_page_count(&source, doc_pages);
@@ -2134,7 +2139,7 @@ fn typst_search(source: &Source, file: &Path, needle: &[char]) -> Result<Vec<Vec
 /// SVG pages lack (Typst's SVG turns glyphs into paths). PID-tagged to avoid collisions with
 /// other instances, and removed with the page files on exit.
 fn typst_text_pdf(source: &Source, file: &Path) -> Result<vecview_pdf::Pdf> {
-    let Source::Typst { dir, stem, tag } = source else {
+    let Source::Typst { dir, stem, tag, .. } = source else {
         bail!("not a Typst or Markdown document");
     };
     let pdf_path = dir.join(format!("vecview-{stem}-{tag}-text.pdf"));
@@ -3165,8 +3170,9 @@ fn spawn_typst_watch(typ: &Path) -> Result<(Source, Child)> {
     // past crash, etc.). Files of other running instances are kept since their PID is alive. This
     // runs before watching starts, so no notification fires.
     sweep_dead_typst_pages(&dir, &stem);
-    // Use the page-number template {p} so typst doesn't error on multi-page documents.
-    let template = dir.join(format!("vecview-{stem}-{tag}-{{p}}.svg"));
+    // One file per page ({p}), named with the page count ({t}) so the current edition can be told
+    // apart from older ones (see `typst_current_total`).
+    let template = dir.join(format!("vecview-{stem}-{tag}-{{p}}-of-{{t}}.svg"));
 
     let mut cmd = Command::new("typst");
     cmd.arg("watch").arg(typ).arg(&template).arg("--format").arg("svg");
@@ -3181,7 +3187,7 @@ fn spawn_typst_watch(typ: &Path) -> Result<(Source, Child)> {
         .spawn()
         .context("failed to launch typst watch")?;
 
-    Ok((Source::Typst { dir, stem, tag }, child))
+    Ok((Source::Typst { dir, stem, tag, total: Arc::new(AtomicUsize::new(0)) }, child))
 }
 
 /// Launch a live Markdown preview. Writes a temp typst wrapper that renders the `.md` via the
@@ -3204,7 +3210,7 @@ fn spawn_markdown_watch(md: &Path) -> Result<(Source, Child)> {
     let wrapper = dir.join(format!("vecview-{stem}-{tag}-main.typ"));
     std::fs::write(&wrapper, cmarker_wrapper_src(md)?)
         .context("failed to write markdown wrapper")?;
-    let template = dir.join(format!("vecview-{stem}-{tag}-{{p}}.svg"));
+    let template = dir.join(format!("vecview-{stem}-{tag}-{{p}}-of-{{t}}.svg"));
 
     // --root "/" so typst may read the .md (and absolute-path images) outside the temp dir.
     let child = Command::new("typst")
@@ -3220,7 +3226,7 @@ fn spawn_markdown_watch(md: &Path) -> Result<(Source, Child)> {
         .spawn()
         .context("failed to launch typst watch (markdown)")?;
 
-    Ok((Source::Typst { dir, stem, tag }, child))
+    Ok((Source::Typst { dir, stem, tag, total: Arc::new(AtomicUsize::new(0)) }, child))
 }
 
 /// Export a Typst or Markdown document to PDF via `typst compile`. Markdown is wrapped with the
@@ -3698,12 +3704,80 @@ fn clamp_origin(center: f32, v: f32, p: f32) -> f32 {
 mod tests {
     use super::{
         apply_fit, content_bbox, parse_cell_px, parse_key, prefetch_delay, resolve_scale,
-        viewport_for, Action, Fit, Keymap, Search, ViewState, PREFETCH_IDLE,
+        viewport_for, Action, Fit, Keymap, Search, Source, ViewState, PREFETCH_IDLE,
     };
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::collections::HashMap;
     use std::time::Duration;
     use vecview_core::{DrawCommand, Page, PathData, PathSegment};
+
+    /// Write an empty page file `name` in `dir`, dated `age_s` seconds ago.
+    fn page_file(dir: &std::path::Path, name: &str, age_s: u64) {
+        let f = std::fs::File::create(dir.join(name)).unwrap();
+        f.set_modified(std::time::SystemTime::now() - Duration::from_secs(age_s)).unwrap();
+    }
+
+    /// A fresh, empty directory for one test, removed when dropped.
+    struct TestDir(std::path::PathBuf);
+    impl TestDir {
+        fn new(name: &str) -> Self {
+            let d = std::env::temp_dir().join(format!("vv-test-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            TestDir(d)
+        }
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn typst_source(dir: &std::path::Path) -> Source {
+        Source::Typst {
+            dir: dir.to_path_buf(),
+            stem: "doc".into(),
+            tag: 7,
+            total: Default::default(),
+        }
+    }
+
+    #[test]
+    fn editing_one_page_keeps_the_pages_typst_did_not_rewrite() {
+        // typst rewrites only the changed page, so page 3 keeps an old mtime but is still current.
+        let dir = TestDir::new("one-page-edit");
+        page_file(dir.path(), "vecview-doc-7-1-of-3.svg", 60);
+        page_file(dir.path(), "vecview-doc-7-2-of-3.svg", 0);
+        page_file(dir.path(), "vecview-doc-7-3-of-3.svg", 60);
+        let src = typst_source(dir.path());
+        src.refresh_typst_pages();
+        assert_eq!(src.page_count(), 3);
+        assert!(src.page_path(2).exists());
+    }
+
+    #[test]
+    fn a_new_page_count_replaces_the_previous_edition() {
+        let dir = TestDir::new("new-count");
+        for p in 1..=3 {
+            page_file(dir.path(), &format!("vecview-doc-7-{p}-of-3.svg"), 60);
+        }
+        for p in 1..=2 {
+            page_file(dir.path(), &format!("vecview-doc-7-{p}-of-2.svg"), 0);
+        }
+        // Another instance's page, and this instance's text-layer PDF, are left alone.
+        page_file(dir.path(), "vecview-doc-8-1-of-3.svg", 60);
+        page_file(dir.path(), "vecview-doc-7-text.pdf", 60);
+        let src = typst_source(dir.path());
+        src.refresh_typst_pages();
+        assert_eq!(src.page_count(), 2);
+        assert_eq!(src.page_path(1), dir.path().join("vecview-doc-7-2-of-2.svg"));
+        assert!(!dir.path().join("vecview-doc-7-3-of-3.svg").exists());
+        assert!(dir.path().join("vecview-doc-8-1-of-3.svg").exists());
+        assert!(dir.path().join("vecview-doc-7-text.pdf").exists());
+    }
 
     fn key(code: KeyCode, ctrl: bool) -> KeyEvent {
         let m = if ctrl {
