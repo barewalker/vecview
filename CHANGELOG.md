@@ -7,10 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-20
+
 ### Fixed
 
 - vecview builds on macOS again. Waiting for the terminal's cell-size reply used a library
   that was only pulled in on Linux. macOS remains untested beyond the build.
+
+### Documentation
+
+- The README opens with a screenshot: a Typst document in nvim beside its live preview in vv.
+  Its source is `docs/images/demo.typ`.
 
 ## [0.4.0] - 2026-12-20
 
@@ -194,6 +201,7 @@ Initial release. Displays SVG, Typst, and PDF in the terminal at vector quality,
 with live reload, zoom and pan, page navigation, and text selection. Output via
 kitty graphics, Sixel, or the Linux framebuffer.
 
+[0.4.1]: https://github.com/barewalker/vecview/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/barewalker/vecview/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/barewalker/vecview/compare/v0.2.4...v0.3.0
 [0.2.4]: https://github.com/barewalker/vecview/compare/v0.2.3...v0.2.4
