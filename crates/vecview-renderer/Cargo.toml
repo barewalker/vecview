@@ -10,7 +10,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
-vecview-core = { path = "../vecview-core", version = "0.3.0" }
+vecview-core = { path = "../vecview-core", version = "0.4.0" }
 lyon.workspace = true
 wgpu.workspace = true
 pollster.workspace = true

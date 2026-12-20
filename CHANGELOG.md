@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-20
+
 ### Added
 
 - **Search.** `/` searches the whole document, `n` / `N` move between matches and `Esc`
@@ -28,6 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The README now says which platforms vecview runs on: Linux, including WSL. Native Windows
   isn't supported yet ([#1](https://github.com/barewalker/vecview/issues/1)).
+- The README is shorter: the details moved to `docs/` (usage, terminals, configuration and
+  development), and the terminals page gains a section on herdr. typst 0.12 or newer is now
+  listed as required, which was already the case.
 
 ## [0.3.0] - 2026-12-18
 
@@ -184,6 +189,7 @@ Initial release. Displays SVG, Typst, and PDF in the terminal at vector quality,
 with live reload, zoom and pan, page navigation, and text selection. Output via
 kitty graphics, Sixel, or the Linux framebuffer.
 
+[0.4.0]: https://github.com/barewalker/vecview/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/barewalker/vecview/compare/v0.2.4...v0.3.0
 [0.2.4]: https://github.com/barewalker/vecview/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/barewalker/vecview/compare/v0.2.2...v0.2.3
