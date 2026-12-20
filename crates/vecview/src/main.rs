@@ -294,6 +294,12 @@ struct Args {
     /// `<file>.pdf` next to the source by default.
     #[arg(long)]
     pdf: bool,
+
+    /// Print the text of every page to stdout and exit (PDF / Typst / Markdown). Each page is
+    /// followed by a form feed, so the count of form feeds is the page count. For editor
+    /// integration, e.g. finding which page holds the text under the cursor.
+    #[arg(long)]
+    text: bool,
 }
 
 fn main() -> Result<()> {
@@ -330,6 +336,11 @@ fn main() -> Result<()> {
     }
 
     let ext = extension(&args.file);
+
+    // Text dump mode (--text): every page's text layer, no terminal/interaction.
+    if args.text {
+        return dump_text(&args.file, &ext);
+    }
 
     // PDF export mode (--pdf): compile Typst/Markdown to PDF and exit, no terminal/interaction.
     if args.pdf {
@@ -3254,6 +3265,37 @@ fn export_to_pdf(file: &Path, ext: &str, out: &Path) -> Result<()> {
         }
         other => bail!("PDF export supports only .typ and .md/.markdown (not .{other})"),
     }
+}
+
+/// `--text`: print each page's text followed by a form feed. A PDF is read as is; Typst and
+/// Markdown are compiled to a temporary PDF first (Typst's SVG has no text, only paths).
+fn dump_text(file: &Path, ext: &str) -> Result<()> {
+    use std::io::Write;
+    let temp = match ext {
+        "pdf" => None,
+        "typ" | "md" | "markdown" => {
+            let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("vv");
+            let out = std::env::temp_dir()
+                .join(format!("vv-text-{stem}-{}.pdf", std::process::id()));
+            export_to_pdf(file, ext, &out)?;
+            Some(out)
+        }
+        other => bail!("--text supports only .pdf, .typ and .md/.markdown (not .{other})"),
+    };
+    let result = (|| {
+        let doc = vecview_pdf::Pdf::open(temp.as_deref().unwrap_or(file))?;
+        let mut out = String::new();
+        for p in 0..doc.page_count() {
+            out.push_str(&search::plain(&doc.page_text(p)?));
+            out.push('\x0c');
+        }
+        Ok::<_, anyhow::Error>(out)
+    })();
+    if let Some(t) = &temp {
+        let _ = std::fs::remove_file(t);
+    }
+    std::io::stdout().write_all(result?.as_bytes())?;
+    Ok(())
 }
 
 /// Run `typst compile <main> <out> --format pdf` (optional `--root`), capturing stderr so it never

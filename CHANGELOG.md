@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `vv --text <file>` prints the text of every page of a PDF, Typst or Markdown document and
+  exits. Each page ends with a form feed, so the form feeds also give the page count.
+- **The nvim plugin follows the cursor.** In a Typst or Markdown source the preview shows the
+  page holding the text around the cursor, a moment after the cursor stops. A page turned by
+  hand stays until the cursor reaches text on another page. `:VVSync` turns it off and on, and
+  `sync = false` in the options starts with it off. Needs a vv with `--text`.
+- The nvim preview shows the page number and the page count on its last row.
+- **nvim preview layout.** The preview is now a split beside the text instead of a float over
+  it, so it no longer hides the right half of long or wrapped lines. `position` (`right`,
+  `below`, `left`, `above`) and `size` (its share of the editor) set where it goes;
+  `:VVLayout` and `:VVSize` change them while it runs. `width` still works as `size`.
+
+### Fixed
+
+- The nvim preview no longer stretches the page. It made the PNG for a 10×20 px cell and
+  then laid it over the window's cells, so on a terminal whose cells have another shape
+  (13×29 px, say) the page came out too tall or too wide. It now takes the cell size from
+  `VECVIEW_CELL_PX` or from the terminal, as vv does; `cell_width` / `cell_height` are only
+  the fallback.
+- SVG `clip-path` is applied. It was ignored, so lines in a matplotlib plot ran past the axes
+  frame (in a `.svg`, and in a Typst document that includes one). A clip path is taken as its
+  bounding rectangle, which is exact for the axes rectangle matplotlib uses; a cut line may
+  reach past the edge by half its width, and raster images are not cropped.
+- The nvim preview no longer covers which-key's menu, notifications or the command-line popup.
+  Kitty draws images above text, so a float that opened over the preview was hidden under it.
+  While one is open, the preview shows the page around it, cut into rectangles placed from
+  one transmitted image.
+- The nvim preview follows the terminal's size. The float kept the size it was opened with.
+- The nvim preview is much lighter. A Typst source is compiled by a `typst watch` kept running
+  beside the preview, which recompiles only what changed (about 50 ms for a deck full of
+  photos, where a fresh compile takes about 550) and also picks up saved chapters and figures
+  it includes. Pages and text are read from the PDF it writes, so a page turn costs tens of
+  ms; before, every page turn compiled the whole document again and a save compiled it twice.
+  Markdown is compiled once per save. Compile errors are shown with `vim.notify`. It also no
+  longer redraws when some other window changes size.
+- The nvim plugin no longer turns past the last page. `:VVNext` there used to report a render
+  error and keep counting, so `:VVPrev` then took as many presses to come back.
+
 ## [0.4.1] - 2026-12-20
 
 ### Fixed

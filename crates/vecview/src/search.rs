@@ -32,8 +32,32 @@ pub fn find(glyphs: &[Glyph], needle: &[char]) -> Vec<Match> {
     if needle.is_empty() {
         return Vec::new();
     }
-    // The page as one string, each character remembering the glyph it came from. A space inserted
-    // for a line break has none.
+    let hay: Vec<(char, Option<usize>)> =
+        layout(glyphs).into_iter().map(|(c, g)| (fold(c), g)).collect();
+
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at + needle.len() <= hay.len() {
+        if hay[at..at + needle.len()].iter().map(|&(c, _)| c).eq(needle.iter().copied()) {
+            let indices = hay[at..at + needle.len()].iter().filter_map(|&(_, g)| g);
+            out.push(spans(glyphs, indices));
+            at += needle.len();
+        } else {
+            at += 1;
+        }
+    }
+    out
+}
+
+/// The page's text in reading order, with the same line handling [`find`] uses: a line break is a
+/// space between words and nothing between two characters of a script written without spaces.
+pub fn plain(glyphs: &[Glyph]) -> String {
+    layout(glyphs).into_iter().map(|(c, _)| c).collect()
+}
+
+/// The page as one string, each character remembering the glyph it came from. A space inserted
+/// for a line break has none. Runs of white space collapse into one space.
+fn layout(glyphs: &[Glyph]) -> Vec<(char, Option<usize>)> {
     let mut hay: Vec<(char, Option<usize>)> = Vec::new();
     let mut line_y = f32::NAN;
     for (i, g) in glyphs.iter().enumerate() {
@@ -59,22 +83,10 @@ pub fn find(glyphs: &[Glyph], needle: &[char]) -> Vec<Match> {
                 hay.push((' ', Some(i)));
             }
         } else {
-            hay.push((fold(g.ch), Some(i)));
+            hay.push((g.ch, Some(i)));
         }
     }
-
-    let mut out = Vec::new();
-    let mut at = 0;
-    while at + needle.len() <= hay.len() {
-        if hay[at..at + needle.len()].iter().map(|&(c, _)| c).eq(needle.iter().copied()) {
-            let indices = hay[at..at + needle.len()].iter().filter_map(|&(_, g)| g);
-            out.push(spans(glyphs, indices));
-            at += needle.len();
-        } else {
-            at += 1;
-        }
-    }
-    out
+    hay
 }
 
 /// Merge the rectangles of consecutive glyphs on the same line into one, so a match reads as a
@@ -156,6 +168,12 @@ mod tests {
         assert_eq!(japanese[0].len(), 2);
         // ...so a space typed there does not match.
         assert!(find(&page(&["ベクター品", "質で表示"]), &needle("品 質")).is_empty());
+    }
+
+    #[test]
+    fn plain_joins_lines_like_find() {
+        assert_eq!(plain(&page(&["see the vector", "quality here"])), "see the vector quality here");
+        assert_eq!(plain(&page(&["ベクター品", "質で表示"])), "ベクター品質で表示");
     }
 
     #[test]

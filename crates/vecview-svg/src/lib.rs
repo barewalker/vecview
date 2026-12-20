@@ -7,7 +7,10 @@
 //!
 //! Since the SVG that Typst emits also turns text into paths, this parser only needs to
 //! handle `Node::Path` to draw the body text and rules. Gradients are approximated by the
-//! first stop color, and clip/mask/image/text nodes are ignored in the initial scope.
+//! first stop color, and mask/text nodes are ignored. `clip-path` is applied as a rectangle
+//! (see [`clip`]).
+
+mod clip;
 
 use anyhow::Result;
 use vecview_core::{
@@ -95,7 +98,7 @@ impl Document for SvgDocument {
     fn render_page(&self, _index: usize) -> Result<Page> {
         let size = self.tree.size();
         let mut commands = Vec::new();
-        walk(self.tree.root(), usvg::Transform::identity(), &mut commands);
+        walk(self.tree.root(), usvg::Transform::identity(), None, &mut commands);
         Ok(Page {
             width: size.width(),
             height: size.height(),
@@ -106,13 +109,26 @@ impl Document for SvgDocument {
 
 /// Recursively walks the group, collecting visible paths/images into `commands`. `prefix`
 /// is the additional transform accumulated from the parent (used for placing nested SVG
-/// images). It is the identity at the top level.
-fn walk(group: &usvg::Group, prefix: usvg::Transform, out: &mut Vec<DrawCommand>) {
+/// images). It is the identity at the top level. `clip` is the rectangle the enclosing
+/// `clip-path`s leave visible, in canvas coordinates (None: nothing clips).
+fn walk(group: &usvg::Group, prefix: usvg::Transform, clip: Option<clip::Rect>, out: &mut Vec<DrawCommand>) {
     for node in group.children() {
         match node {
-            usvg::Node::Group(g) => walk(g, prefix, out),
-            usvg::Node::Path(p) => push_path(p, prefix, out),
-            usvg::Node::Image(img) => convert_image(img, prefix, out),
+            usvg::Node::Group(g) => {
+                let clip = match g.clip_path() {
+                    Some(cp) => {
+                        let r = clip::narrow(clip, clip::bounds_of(cp, prefix.pre_concat(g.abs_transform())));
+                        if clip::is_empty(&r) {
+                            continue;
+                        }
+                        Some(r)
+                    }
+                    None => clip,
+                };
+                walk(g, prefix, clip, out)
+            }
+            usvg::Node::Path(p) => push_path(p, prefix, clip, out),
+            usvg::Node::Image(img) => convert_image(img, prefix, clip, out),
             // Text is outside the initial scope (in Typst/PDF SVG, characters arrive turned into paths).
             usvg::Node::Text(_) => {}
         }
@@ -123,7 +139,7 @@ fn walk(group: &usvg::Group, prefix: usvg::Transform, out: &mut Vec<DrawCommand>
 /// while nested SVG (the data:image/svg+xml that typst emits via `image("…​.svg")`) is
 /// imported by traversing its tree and keeping it as vectors (preserving vector quality).
 /// Soft masks/clips on the parent group are not supported.
-fn convert_image(img: &usvg::Image, prefix: usvg::Transform, out: &mut Vec<DrawCommand>) {
+fn convert_image(img: &usvg::Image, prefix: usvg::Transform, clip: Option<clip::Rect>, out: &mut Vec<DrawCommand>) {
     if !img.is_visible() {
         return;
     }
@@ -139,10 +155,15 @@ fn convert_image(img: &usvg::Image, prefix: usvg::Transform, out: &mut Vec<DrawC
                 return;
             }
             let fit = usvg::Transform::from_scale(bw / tw, bh / th);
-            walk(tree.root(), img_ts.pre_concat(fit), out);
+            walk(tree.root(), img_ts.pre_concat(fit), clip, out);
         }
         kind => {
             if let Some(image) = decode_raster(kind, img, prefix) {
+                // Not cropped: kept whole unless it lies wholly outside the clip.
+                let [x, y, w, h] = image.rect;
+                if clip.is_some_and(|c| x + w <= c[0] || x >= c[2] || y + h <= c[1] || y >= c[3]) {
+                    return;
+                }
                 out.push(DrawCommand::Image(image));
             }
         }
@@ -178,7 +199,7 @@ fn map_pt(ts: &usvg::Transform, x: f32, y: f32) -> (f32, f32) {
     (ts.sx * x + ts.kx * y + ts.tx, ts.ky * x + ts.sy * y + ts.ty)
 }
 
-fn push_path(path: &usvg::Path, prefix: usvg::Transform, out: &mut Vec<DrawCommand>) {
+fn push_path(path: &usvg::Path, prefix: usvg::Transform, clip: Option<clip::Rect>, out: &mut Vec<DrawCommand>) {
     if !path.is_visible() {
         return;
     }
@@ -215,26 +236,17 @@ fn push_path(path: &usvg::Path, prefix: usvg::Transform, out: &mut Vec<DrawComma
     match (stroke, dash) {
         (Some(stroke), Some((pattern, offset))) => {
             if let Some(fill) = fill {
-                out.push(DrawCommand::Path(PathData {
-                    segments: segments.clone(),
-                    fill: Some(fill),
-                    stroke: None,
-                }));
+                let data = PathData { segments: segments.clone(), fill: Some(fill), stroke: None };
+                clip::push(data, clip, out);
             }
+            // Dashed before clipping, so the dash phase is the one the whole line has.
             let dashed = dash_segments(&segments, &pattern, offset, scale);
             if !dashed.is_empty() {
-                out.push(DrawCommand::Path(PathData {
-                    segments: dashed,
-                    fill: None,
-                    stroke: Some(stroke),
-                }));
+                let data = PathData { segments: dashed, fill: None, stroke: Some(stroke) };
+                clip::push(data, clip, out);
             }
         }
-        (stroke, _) => out.push(DrawCommand::Path(PathData {
-            segments,
-            fill,
-            stroke,
-        })),
+        (stroke, _) => clip::push(PathData { segments, fill, stroke }, clip, out),
     }
 }
 

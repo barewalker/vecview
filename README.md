@@ -77,6 +77,7 @@ vv --pdf notes.md            # export Typst / Markdown to notes.pdf and exit
 vv doc.typ -z 150            # start at 150% zoom
 vv doc.typ -b sixel          # force a backend [kitty|tmux|herdr|sixel|framebuffer]
 vv --render doc.typ --size 800x1000 -o preview.png   # one page to PNG, no terminal
+vv --text doc.typ            # every page's text, each page ending with a form feed
 ```
 
 ### Keys

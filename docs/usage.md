@@ -144,6 +144,15 @@ vv --render paper.pdf --size 700x900 --page 3 -o -    # send page 3 to stdout
 | `-o, --output` | Output PNG path. `-` for stdout (default `-`) |
 | `-z, --zoom` | Zoom % (shared with normal display) |
 
+### Page text (`--text`)
+
+`vv --text <file>` prints the text of every page of a PDF, Typst or Markdown
+document to stdout and exits. Each page ends with a form feed (`\f`), so the
+number of form feeds is the page count. Lines are joined the same way search
+joins them: a line break is a space between words and nothing between two
+Japanese or Chinese characters. The nvim plugin uses it to find the page that
+holds the text under the cursor.
+
 ## Editor / file-manager integration (yazi / nvim)
 
 Integration plugins built on top of `vv --render` (headless PNG output) are
@@ -152,7 +161,7 @@ bundled in this repository.
 - **[examples/nvim](../examples/nvim/)** — `vv.nvim`. Shows a live preview of
   SVG / Typst / PDF inside Neovim (pure Lua, no third-party dependencies, Kitty
   graphics). Display a `.typ` in a separate window with `:VV` and have it redraw
-  on every save. **Writing papers and documents stays entirely inside nvim.**
+  on every save and follow the cursor from page to page. **Writing papers and documents stays entirely inside nvim.**
 - **[examples/yazi](../examples/yazi/)** — `vv.yazi`. A previewer that shows
   SVG / Typst / PDF in yazi's preview pane. Especially useful because **Typst
   can't be viewed in yazi alone**.
