@@ -94,11 +94,60 @@ fn query_cell_px() -> Option<(u32, u32)> {
     read_cell_reply(std::time::Duration::from_millis(200))
 }
 
-/// Read a `CSI 6 ; height ; width t` reply from stdin within `timeout`, returning `(width, height)`.
+/// Read a `CSI 6 ; height ; width t` reply within `timeout`, returning `(width, height)`.
 ///
-/// Elsewhere than on Unix there is no way to wait on stdin with a timeout here, so the query goes
-/// unanswered and the cell size falls back to `VECVIEW_CELL_PX` or the default.
-#[cfg(not(unix))]
+/// On Windows the console hands the terminal's reply over as key presses, one per character, read
+/// here straight from the console input (crossterm's key events lose them).
+#[cfg(windows)]
+fn read_cell_reply(timeout: std::time::Duration) -> Option<(u32, u32)> {
+    use std::time::Instant;
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, ReadConsoleInputW, INPUT_RECORD, KEY_EVENT, STD_INPUT_HANDLE,
+    };
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    let deadline = Instant::now() + timeout;
+    let mut buf: Vec<u8> = Vec::with_capacity(32);
+    // SAFETY: plain console calls on the process's own input handle, into a local record.
+    unsafe {
+        let input = GetStdHandle(STD_INPUT_HANDLE);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero()
+                || WaitForSingleObject(input, remaining.as_millis() as u32) != WAIT_OBJECT_0
+            {
+                return None;
+            }
+            let mut rec: INPUT_RECORD = std::mem::zeroed();
+            let mut n = 0u32;
+            if ReadConsoleInputW(input, &mut rec, 1, &mut n) == 0 || n == 0 {
+                return None;
+            }
+            if rec.EventType != KEY_EVENT as u16 {
+                continue;
+            }
+            let key = rec.Event.KeyEvent;
+            if key.bKeyDown == 0 {
+                continue;
+            }
+            match key.uChar.UnicodeChar {
+                c @ 1..=0x7f => buf.push(c as u8),
+                _ => continue, // A key with no character (Shift, say).
+            }
+            if let Some(c) = parse_cell_reply(&buf) {
+                return Some(c);
+            }
+            if buf.contains(&b't') {
+                return None;
+            }
+        }
+    }
+}
+
+/// Elsewhere (neither Unix nor Windows) the query goes unanswered and the cell size falls back to
+/// `VECVIEW_CELL_PX` or the default.
+#[cfg(not(any(unix, windows)))]
 fn read_cell_reply(_timeout: std::time::Duration) -> Option<(u32, u32)> {
     None
 }

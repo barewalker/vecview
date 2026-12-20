@@ -2,7 +2,7 @@
 
 vecview draws images with the Kitty graphics protocol, Sixel, or directly on the Linux
 framebuffer. This page covers which one is used where, and how to set up tmux, herdr,
-WSL and a bare console.
+WSL, Windows itself and a bare console.
 
 ## Output backends
 
@@ -67,6 +67,28 @@ backend by itself. Two things it can't find out on its own:
 
 Image transfers are throttled to one every 200 ms by default under herdr. If your terminal
 keeps up, a smaller `VECVIEW_MIN_FRAME_MS` (e.g. `50`) makes paging feel quicker.
+
+## Windows
+
+`vv.exe` runs on Windows itself, without WSL:
+
+```powershell
+cargo install --locked vecview --features bundled   # Rust with the MSVC toolchain
+winget install --id Typst.Typst                     # for .typ and .md
+```
+
+- **Terminals.** Windows Terminal 1.22 or later (Sixel, picked automatically) or WezTerm
+  (Kitty graphics). The old console window (conhost) shows no images.
+- **Rendering** uses DirectX 12, which every Windows 10/11 has; without a GPU (a VM, a
+  remote desktop) it falls back to Windows' software renderer, slower but complete.
+- **Fonts.** typst finds the Windows fonts by itself, so Japanese needs no setup.
+- **Settings** are read from `%APPDATA%\vecview\config.toml`.
+- **Editors.** The control socket is a named pipe (see
+  [usage](usage.md#turning-pages-from-another-program-control-socket)), and the nvim
+  plugin follows the cursor there too; `:VVPane` opens vv in a Windows Terminal pane.
+- Not on Windows: the framebuffer, and tmux / herdr (run those in WSL).
+- A vv whose window is closed (rather than quit with `q`) leaves its temporary pages in
+  `%TEMP%`; the next vv on the same file removes them.
 
 ## WSL (Windows Terminal)
 

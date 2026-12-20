@@ -135,9 +135,16 @@ pub struct Renderer {
 impl Renderer {
     /// Initializes wgpu headlessly. Prefers Vulkan so it works even on a bare TTY,
     /// and falls back to a software adapter (e.g. lavapipe) if none can be acquired.
+    /// On Windows, DirectX 12 too: every Windows has it, with WARP as its software
+    /// adapter where there is no GPU (a VM, a remote desktop), and Vulkan or GL drivers
+    /// are not a given there.
     pub fn new() -> Result<Self> {
+        #[cfg(windows)]
+        let backends = wgpu::Backends::DX12 | wgpu::Backends::VULKAN | wgpu::Backends::GL;
+        #[cfg(not(windows))]
+        let backends = wgpu::Backends::VULKAN | wgpu::Backends::GL;
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
+            backends,
             flags: wgpu::InstanceFlags::default(),
             memory_budget_thresholds: Default::default(),
             backend_options: Default::default(),

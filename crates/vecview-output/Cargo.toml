@@ -24,3 +24,11 @@ nix.workspace = true
 # The framebuffer backend is Linux only.
 [target.'cfg(target_os = "linux")'.dependencies]
 memmap2.workspace = true
+
+# Reading the terminal's answer to the cell-size query from the console input (src/lib.rs).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+] }

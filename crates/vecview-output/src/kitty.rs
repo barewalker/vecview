@@ -443,8 +443,9 @@ impl OutputBackend for KittyBackend {
 fn cell_footprint(w: u32, h: u32) -> (u32, u32) {
     // cols/rows come from the (reliable) character grid; the pixel cell size from the shared
     // detector (env / TIOCGWINSZ / terminal query) so it matches available_area's resolution.
-    let (max_cols, max_rows) = match crossterm::terminal::window_size() {
-        Ok(ws) if ws.columns > 0 && ws.rows > 0 => (ws.columns as u32, ws.rows as u32),
+    // terminal::size(), not window_size(): the latter fails on Windows (no pixel size there).
+    let (max_cols, max_rows) = match crossterm::terminal::size() {
+        Ok((c, r)) if c > 0 && r > 0 => (c as u32, r as u32),
         _ => (80, 24),
     };
     let (cell_w, cell_h) = crate::cell_px().unwrap_or((8, 16));

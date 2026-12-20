@@ -693,8 +693,13 @@ local function fnv1a32(str)
 	return h
 end
 
--- The socket a vv showing `file` (a real path) listens on.
+local WINDOWS = vim.fn.has("win32") == 1
+
+-- The socket a vv showing `file` (a real path) listens on: on Windows a named pipe.
 local function socket_path(file)
+	if WINDOWS then
+		return string.format("\\\\.\\pipe\\vecview-%s-%08x", vim.env.USERNAME or "user", fnv1a32(file))
+	end
 	local dir
 	local run = vim.env.XDG_RUNTIME_DIR
 	if run and run ~= "" then
@@ -706,9 +711,9 @@ local function socket_path(file)
 end
 
 -- Whether a vv is listening on `sock`. A socket file can outlive its vv (one killed with SIGKILL, or an older vv
--- killed by any signal); one nobody listens on is removed here.
+-- killed by any signal); one nobody listens on is removed here. A Windows pipe goes away with its vv.
 local function alive(sock)
-	if not vim.uv.fs_stat(sock) then
+	if not WINDOWS and not vim.uv.fs_stat(sock) then
 		return false
 	end
 	local ok, ch = pcall(vim.fn.sockconnect, "pipe", sock)
@@ -716,8 +721,19 @@ local function alive(sock)
 		vim.fn.chanclose(ch)
 		return true
 	end
-	os.remove(sock)
+	if not WINDOWS then
+		os.remove(sock)
+	end
 	return false
+end
+
+-- Whether there may be a vv on `sock`: the socket file is there (cheap, for every cursor move); on Windows, where a
+-- pipe has no file, whether one answers.
+local function present(sock)
+	if WINDOWS then
+		return alive(sock)
+	end
+	return vim.uv.fs_stat(sock) ~= nil
 end
 
 local stop_remote
@@ -834,7 +850,7 @@ follow_remote = function()
 	for sock, t in pairs(targets) do
 		local kind, target = t[1], t[2]
 		local r = remotes[sock]
-		if not vim.uv.fs_stat(sock) then
+		if not present(sock) then
 			stop_remote(sock) -- No vv there, or it quit.
 		elseif not r or r.file ~= target then
 			if alive(sock) then
@@ -862,9 +878,16 @@ end
 -- Each multiplexer has its own command for a new pane. Where one can, the pane gets a shell and `vv <file>` is typed
 -- into it, so the user's shell setup applies (a `vv` wrapper function, its environment). The focus stays in nvim.
 
+-- vim.system, not vim.fn.system: the latter refuses Windows' app aliases (wt.exe is a 0-byte link into the
+-- Store app) as "not executable".
 local function run(cmd)
-	local out = vim.fn.system(cmd)
-	return vim.v.shell_error == 0, vim.trim(out)
+	local ok, res = pcall(function()
+		return vim.system(cmd, { text = true }):wait()
+	end)
+	if not ok then
+		return false, tostring(res)
+	end
+	return res.code == 0, vim.trim((res.stdout or "") .. (res.code ~= 0 and res.stderr or ""))
 end
 
 local PANES = {}
@@ -957,6 +980,35 @@ PANES.kitty = function(line)
 	return run({ "kitty", "@", "send-text", "--match", "id:" .. id, line .. "\r" })
 end
 
+PANES.wt = function(line)
+	-- Windows Terminal runs a command directly in the new pane, and gives the focus to it: hand it back.
+	-- `;` separates wt's own commands, so it may not appear in the line.
+	if line:find(";", 1, true) then
+		return false, "Windows Terminal can't take a path with ';'"
+	end
+	local ok, err = run({
+		"wt",
+		"-w",
+		"0",
+		"split-pane",
+		config.pane_direction == "below" and "-H" or "-V",
+		"-s",
+		tostring(config.pane_ratio),
+		"-d",
+		vim.fn.getcwd(),
+		vim.o.shell,
+		WINDOWS and "/k" or "-ic",
+		line,
+	})
+	if not ok then
+		return false, err
+	end
+	vim.defer_fn(function()
+		run({ "wt", "-w", "0", "move-focus", "previous" })
+	end, 300)
+	return true
+end
+
 PANES.zellij = function(line)
 	-- zellij runs a command directly rather than typing it into a shell.
 	return run({
@@ -1018,6 +1070,8 @@ local function detect_pane()
 		return "wezterm"
 	elseif vim.env.KITTY_WINDOW_ID then
 		return "kitty"
+	elseif vim.env.WT_SESSION then
+		return "wt"
 	end
 end
 

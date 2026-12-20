@@ -4,7 +4,8 @@
 
 `config.toml` holds your standing preferences, so you don't have to export
 environment variables from a shell rc. Its path is `VECVIEW_CONFIG` >
-`$XDG_CONFIG_HOME/vecview/config.toml` > `~/.config/vecview/config.toml`, and
+`$XDG_CONFIG_HOME/vecview/config.toml` > `~/.config/vecview/config.toml`
+(on Windows `%APPDATA%\vecview\config.toml`), and
 it's optional — without it everything falls back to the defaults below.
 
 ```toml

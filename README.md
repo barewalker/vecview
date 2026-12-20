@@ -31,9 +31,9 @@ bitmap and gets blurry. vecview is a **renderer, not a bitmap viewer**:
 
 ## Installation
 
-vecview runs on Linux, including WSL. Native Windows isn't supported yet: on
-Windows, install it inside WSL. Native Windows support is planned and tracked in
-[#1](https://github.com/barewalker/vecview/issues/1). macOS is untested.
+vecview runs on Linux (including WSL) and on Windows itself, in Windows
+Terminal or WezTerm (see [Windows](https://github.com/barewalker/vecview/blob/main/docs/terminals.md#windows)).
+macOS is untested.
 
 ```bash
 # Everything included — fetches libpdfium during the build and embeds it
@@ -61,7 +61,7 @@ mv vv-x86_64-linux-gnu ~/.local/bin/vv
 |---|---|---|
 | **libpdfium** | PDF, and copy/search in Typst | Embedded by `--features bundled` and in the prebuilt binary; otherwise see [installing libpdfium](https://github.com/barewalker/vecview/blob/main/docs/configuration.md#libpdfium) |
 | **typst** 0.12 or newer | `.typ` and `.md` files | Must be on `PATH`. Markdown also fetches the `cmarker` package once |
-| **Vulkan driver** (Mesa RADV/ANV, lavapipe, etc.) | SVG, Typst and Markdown | Rendering runs headless on the GPU |
+| **Vulkan driver** (Mesa RADV/ANV, lavapipe, etc.) | SVG, Typst and Markdown | Rendering runs headless on the GPU. On Windows, DirectX 12 (built in) is used |
 
 ## Usage
 
@@ -119,8 +119,8 @@ Implemented: display of SVG / Typst / Markdown / PDF / HTML / PNG / JPEG, live r
 on file changes, Kitty / Sixel / framebuffer output (also under tmux and herdr),
 vector-quality zoom, multi-page navigation, search, and text selection and copy.
 
-Not yet supported / known limitations: native Windows (use WSL; see
-[#1](https://github.com/barewalker/vecview/issues/1)), faithful rendering of gradients
+Not yet supported / known limitations: the framebuffer and tmux/herdr on Windows itself,
+faithful rendering of gradients
 and clip paths, and the stability of high-frequency image updates on some terminals
 (see [Terminals](https://github.com/barewalker/vecview/blob/main/docs/terminals.md)).
 

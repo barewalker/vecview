@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   matched against the text of that PDF itself, so it never jumps to a page the PDF doesn't
   have the text on.
 - `vv --no-follow` opens no control socket, for a view that should stay where it is.
+- **Windows itself, without WSL** ([#1](https://github.com/barewalker/vecview/issues/1)):
+  `vv.exe` in Windows Terminal (Sixel) or WezTerm, rendering with DirectX 12, the cell size
+  read from the terminal, settings in `%APPDATA%\vecview`, and the control socket as a named
+  pipe that the nvim plugin follows. `:VVPane` opens a Windows Terminal pane. CI builds and
+  tests on Windows too.
 - **`:VVPane` opens vv in a pane beside nvim** (the current file, `pdf` for the PDF of the same
   name, `!` for `--no-follow`), in herdr, tmux, zellij, WezTerm or kitty, found among nvim's
   ancestor processes. The focus stays in nvim, and the new vv follows the cursor.

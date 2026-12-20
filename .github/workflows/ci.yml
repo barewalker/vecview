@@ -31,3 +31,22 @@ jobs:
       # テスト）は CI のクリーン環境では動かないため、ロジックのユニットテストのみ実行する。
       - name: Unit tests
         run: cargo test -p vecview --bins --locked
+
+  # Windows 本体 (WSL なし) でも組めて、ロジックのテストが通ることを確かめる。名前付きパイプ・
+  # パスの扱い (\\?\ やドライブ) など Windows でだけ通る道がある。
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Unit tests
+        run: cargo test -p vecview --bins --locked

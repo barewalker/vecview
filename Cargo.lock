@@ -4222,6 +4222,7 @@ dependencies = [
  "vecview-pdf",
  "vecview-renderer",
  "vecview-svg",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4243,6 +4244,7 @@ dependencies = [
  "memmap2",
  "nix 0.29.0",
  "vecview-core",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

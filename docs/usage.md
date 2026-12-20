@@ -155,7 +155,7 @@ holds the text under the cursor.
 
 ### Turning pages from another program (control socket)
 
-An interactive vv listens on a Unix socket named after the file it shows, so an
+An interactive vv listens on a socket named after the file it shows, so an
 editor in another pane — of any multiplexer or terminal, or in another terminal
 window — can find it from the file alone and keep it on the page being edited.
 Both must run on the same machine as the same user.
@@ -163,11 +163,15 @@ Both must run on the same machine as the same user.
 - Socket: `$XDG_RUNTIME_DIR/vecview/<hash>.sock`, or
   `${TMPDIR:-/tmp}/vecview-$USER/<hash>.sock` without `XDG_RUNTIME_DIR`. The
   directory is private to the user (mode 700).
+- On Windows, a named pipe instead: `\\.\pipe\vecview-<USERNAME>-<hash>`. Only
+  the user can write to it. The first vv on a file keeps it.
 - `<hash>`: the 32-bit FNV-1a hash of the file's canonical (symlink-free)
-  absolute path, as 8 lowercase hex digits.
+  absolute path in UTF-8 (on Windows as `C:\dir\file`, without `\\?\`), as 8
+  lowercase hex digits.
 - Protocol: lines of text. `page N` shows page N (1-based; past the end shows
   the last page). Other lines are ignored; nothing is sent back.
-- A second vv on the same file takes the socket over; a vv removes it on exit.
+- A second vv on the same file takes the socket over; a vv removes it on exit
+  (Unix).
 - `vv --no-follow <file>` opens no socket: nothing outside can turn its pages.
 
 ```bash

@@ -49,6 +49,18 @@ data-url = { version = "0.3", optional = true }
 # neither building nor displaying other formats needs it installed.
 fontique = { version = "0.14", default-features = false, features = ["fontconfig-dlopen"], optional = true }
 
+# Whether a process is still running (to sweep temporary pages a crashed vv left behind), and the
+# named pipe an editor turns the pages through (src/control.rs).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 icy_sixel = "0.5.0"
 # Opens the pseudo-terminal the idle-CPU test runs `vv` in.

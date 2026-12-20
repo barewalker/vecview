@@ -117,7 +117,8 @@ same name, `:VVPane!` adds `--no-follow`. If a vv already shows the file, none
 is opened; it is just brought to the cursor's page. The multiplexer is the
 nearest one among nvim's ancestor processes — herdr, tmux, zellij, WezTerm or
 kitty (which needs `allow_remote_control`) — not the environment, which a
-nested one inherits from the outer one. The `pane` option names one, or takes a
+nested one inherits from the outer one. On Windows, where there is no process
+tree to read, it goes by the environment, and Windows Terminal works too. The `pane` option names one, or takes a
 function that opens a pane running a given shell command. No `:VV` is needed, and nvim draws
 nothing; vv keeps its own zoom, search and copy. It works with any multiplexer
 because vv is found by the file, through the socket it listens on (see
@@ -147,7 +148,7 @@ an older one keeps the manual page turns and says so once.
 | `size` | `0.5` | Its share of the editor: of the width for right/left, of the height for above/below (0.1–0.9). `width` is still read as this |
 | `vv` | `"vv"` | The vv executable name |
 | `sync` | `true` | Follow the cursor in Typst / Markdown sources (see above) |
-| `pane` | `"auto"` | How `:VVPane` opens a pane: `"auto"`, `"herdr"`, `"tmux"`, `"zellij"`, `"wezterm"`, `"kitty"`, or `function(line)` that opens one running the shell command `line` and returns `true` (or `false, reason`) |
+| `pane` | `"auto"` | How `:VVPane` opens a pane: `"auto"`, `"herdr"`, `"tmux"`, `"zellij"`, `"wezterm"`, `"kitty"`, `"wt"` (Windows Terminal), or `function(line)` that opens one running the shell command `line` and returns `true` (or `false, reason`) |
 | `pane_direction` / `pane_ratio` | `"right"` / `0.5` | Where the new pane goes (`"right"` or `"below"`) and its share |
 
 ## Known limitations (MVP)

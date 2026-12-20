@@ -29,7 +29,7 @@ use vecview_renderer::Renderer;
 use vecview_svg::SvgDocument;
 
 #[cfg(feature = "html")]
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod control;
 mod html;
 mod raster;
@@ -417,11 +417,11 @@ fn main() -> Result<()> {
             (source, Some(child))
         }
         "svg" => {
-            let canonical = std::fs::canonicalize(&args.file).unwrap_or_else(|_| args.file.clone());
+            let canonical = canonicalize(&args.file).unwrap_or_else(|_| args.file.clone());
             (Source::Svg(canonical), None)
         }
         e if opens_on_worker(e) => {
-            let file = std::fs::canonicalize(&args.file).unwrap_or_else(|_| args.file.clone());
+            let file = canonicalize(&args.file).unwrap_or_else(|_| args.file.clone());
             doc_mtime = mtime_of(&file);
             (
                 Source::Worker {
@@ -532,7 +532,7 @@ fn main() -> Result<()> {
     let interactive = std::io::IsTerminal::is_terminal(&std::io::stdout());
     // Let an editor in another pane or window turn the pages (see `control`). Held to the end of
     // the session: dropping it removes the socket.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let _control = if interactive && !args.no_follow {
         control::listen(&args.file, tx.clone(), Msg::GotoPage)
     } else {
@@ -1734,14 +1734,19 @@ fn read_key_overrides() -> std::collections::HashMap<String, Vec<String>> {
 }
 
 /// The config file path. Precedence: VECVIEW_CONFIG environment variable >
-/// $XDG_CONFIG_HOME/vecview/config.toml > ~/.config/vecview/config.toml.
+/// $XDG_CONFIG_HOME/vecview/config.toml > ~/.config/vecview/config.toml; on Windows, where HOME is
+/// usually unset, %APPDATA%\vecview\config.toml instead of the last.
 fn config_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("VECVIEW_CONFIG") {
         return Some(PathBuf::from(p));
     }
+    #[cfg(not(windows))]
+    let home = || std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config"));
+    #[cfg(windows)]
+    let home = || std::env::var_os("APPDATA").map(PathBuf::from);
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+        .or_else(home)?;
     Some(base.join("vecview").join("config.toml"))
 }
 
@@ -2244,7 +2249,7 @@ fn typst_text_pdf(source: &Source, file: &Path) -> Result<vecview_pdf::Pdf> {
     let (main, root) = match extension(file).as_str() {
         "md" | "markdown" => (
             dir.join(format!("vecview-{stem}-{tag}-main.typ")),
-            Some(PathBuf::from("/")),
+            Some(md_root(file)),
         ),
         _ => (file.to_path_buf(), typst_root(file)),
     };
@@ -3150,7 +3155,7 @@ fn render_md_headless(
     // --root "/" so typst may read the .md (and absolute-path images) outside the temp dir.
     compile_typst_headless(
         &wrapper,
-        Some(Path::new("/")),
+        Some(&md_root(file)),
         stem,
         page,
         out_w,
@@ -3221,13 +3226,50 @@ fn compile_typst_headless(
     res
 }
 
+/// The root a Markdown wrapper is compiled with, so that typst may read the `.md` (and the images
+/// it names by absolute path) from anywhere: `/` on Unix; on Windows the root of the `.md`'s drive,
+/// where typst's paths start with `/` too (see `typst_abs_path`).
+fn md_root(md: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::path::Component;
+        let abs = canonicalize(md).unwrap_or_else(|_| md.to_path_buf());
+        if let Some(Component::Prefix(p)) = abs.components().next() {
+            // "C:" + "\\" = "C:\\" (Path::join("\\") would replace the path, not extend it).
+            let mut root = p.as_os_str().to_owned();
+            root.push("\\");
+            return PathBuf::from(root);
+        }
+    }
+    let _ = md;
+    PathBuf::from("/")
+}
+
+/// An absolute path as typst names it under the root `md_root` gives: as is on Unix; on Windows
+/// without the drive, with `/` between the parts (typst rejects a `\`).
+fn typst_abs_path(abs: &Path) -> String {
+    #[cfg(windows)]
+    {
+        use std::path::Component;
+        let parts: Vec<_> = abs
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(p) => Some(p.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+        return format!("/{}", parts.join("/"));
+    }
+    #[allow(unreachable_code)]
+    abs.to_string_lossy().into_owned()
+}
+
 /// Build the source of a temp typst file that renders a Markdown file via the cmarker package.
 /// `typst watch`/`compile` tracks the `read()` dependency, so editing the `.md` triggers a rebuild.
 fn cmarker_wrapper_src(md: &Path) -> Result<String> {
-    let md_abs = std::fs::canonicalize(md).unwrap_or_else(|_| md.to_path_buf());
+    let md_abs = canonicalize(md).unwrap_or_else(|_| md.to_path_buf());
     // Escape the path for a typst string literal.
-    let esc = md_abs
-        .to_string_lossy()
+    let esc = typst_abs_path(&md_abs)
         .replace('\\', "\\\\")
         .replace('"', "\\\"");
     // Page geometry. Default to a paged size (A4) so a long document splits into pages that vv's
@@ -3305,8 +3347,7 @@ fn parse_size(s: &str) -> Option<(u32, u32)> {
 
 /// Among `vecview-<stem>-<pid>-…` files in `dir`, delete those whose `<pid>` process is no longer
 /// alive (i.e. files left behind without cleanup after a past crash, etc.). Files of other running
-/// instances are kept since their PID is alive. Process-liveness uses Linux's /proc; on other OSes
-/// it does nothing (leaving it to `/tmp` being cleared on reboot).
+/// instances are kept since their PID is alive. See `process_alive` for the OSes where it works.
 fn sweep_dead_typst_pages(dir: &Path, stem: &str) {
     let prefix = format!("vecview-{stem}-");
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -3330,14 +3371,36 @@ fn sweep_dead_typst_pages(dir: &Path, stem: &str) {
     }
 }
 
-/// Whether the PID's process is alive. On Linux, judge by the presence of `/proc/<pid>`. On other
-/// OSes, always return true (the safe side = don't delete) and perform no cleanup.
+/// Whether the PID's process is alive. On Linux, judge by the presence of `/proc/<pid>`; on Windows,
+/// whose temp folder is never cleared by itself, by opening the process and asking whether it has
+/// exited. On other OSes, always return true (the safe side = don't delete) and perform no cleanup.
 fn process_alive(pid: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
         Path::new(&format!("/proc/{pid}")).exists()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, GetLastError, ERROR_ACCESS_DENIED, STILL_ACTIVE,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: plain Win32 calls on a handle opened and closed here.
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                // No such process, unless it belongs to someone we may not look at.
+                return GetLastError() == ERROR_ACCESS_DENIED;
+            }
+            let mut code = 0u32;
+            let ok = GetExitCodeProcess(h, &mut code) != 0;
+            CloseHandle(h);
+            !ok || code == STILL_ACTIVE as u32
+        }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = pid;
         true
@@ -3420,7 +3483,7 @@ fn spawn_markdown_watch(md: &Path) -> Result<(Source, Child)> {
     let child = Command::new("typst")
         .arg("watch")
         .arg("--root")
-        .arg("/")
+        .arg(md_root(md))
         .arg(&wrapper)
         .arg(&template)
         .arg("--format")
@@ -3460,7 +3523,7 @@ fn export_to_pdf(file: &Path, ext: &str, out: &Path) -> Result<()> {
             let wrapper = dir.join(format!("vv-export-{stem}-{tag}.typ"));
             std::fs::write(&wrapper, cmarker_wrapper_src(file)?)
                 .context("failed to write markdown wrapper")?;
-            let r = typst_compile_pdf(&wrapper, Some(Path::new("/")), out);
+            let r = typst_compile_pdf(&wrapper, Some(&md_root(file)), out);
             let _ = std::fs::remove_file(&wrapper);
             r
         }
@@ -3526,6 +3589,24 @@ fn typst_compile_pdf(main: &Path, root: Option<&Path>, out: &Path) -> Result<()>
     Ok(())
 }
 
+/// `std::fs::canonicalize`, but on Windows without the `\\?\` (or `\\?\UNC\`) prefix it adds: the
+/// paths other programs (typst, editors, file URLs) give and expect have none, and comparing or
+/// hashing a path with one against a path without it would fail.
+pub(crate) fn canonicalize(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
+    let canon = std::fs::canonicalize(path)?;
+    #[cfg(windows)]
+    {
+        let s = canon.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return Ok(PathBuf::from(format!(r"\\{rest}")));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return Ok(PathBuf::from(rest));
+        }
+    }
+    Ok(canon)
+}
+
 fn mtime_of(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
@@ -3533,7 +3614,8 @@ fn mtime_of(path: &Path) -> Option<SystemTime> {
 fn which_typst() -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path).find_map(|dir| {
-        let candidate = dir.join("typst");
+        // `std::env::consts::EXE_SUFFIX` is ".exe" on Windows, where the file is typst.exe.
+        let candidate = dir.join(format!("typst{}", std::env::consts::EXE_SUFFIX));
         candidate.is_file().then_some(candidate)
     })
 }
@@ -3551,14 +3633,14 @@ fn typst_root(doc: &Path) -> Option<PathBuf> {
     if std::env::var_os("TYPST_ROOT").is_some() {
         return None; // Respect the user's explicit choice; typst reads it itself.
     }
-    let canon = doc.canonicalize().ok()?;
+    let canon = canonicalize(doc).ok()?;
     let start = canon.parent()?;
     for dir in start.ancestors() {
         if dir.join("typst.toml").is_file() || dir.join(".git").exists() {
             return Some(dir.to_path_buf());
         }
     }
-    let cwd = std::env::current_dir().ok()?.canonicalize().ok()?;
+    let cwd = canonicalize(std::env::current_dir().ok()?).ok()?;
     start.starts_with(&cwd).then_some(cwd)
 }
 
@@ -3656,7 +3738,16 @@ fn available_area(backend_name: &str, scale: u32) -> (u32, u32) {
     // the pane be filled correctly thereafter.
     // Cell size: VECVIEW_CELL_PX → TIOCGWINSZ → a one-shot terminal query (covers tmux), else 8x16.
     let (cell_w, cell_h) = cell_px().unwrap_or((8, 16));
-    if let Ok(ws) = crossterm::terminal::window_size() {
+    // On Windows window_size() always fails (no pixel size there); the cell count still comes.
+    let ws = crossterm::terminal::window_size().or_else(|_| {
+        crossterm::terminal::size().map(|(columns, rows)| crossterm::terminal::WindowSize {
+            rows,
+            columns,
+            width: 0,
+            height: 0,
+        })
+    });
+    if let Ok(ws) = ws {
         if ws.width > 0 && ws.height > 0 {
             return (ws.width as u32, ws.height as u32);
         }
@@ -3878,7 +3969,7 @@ fn probe_and_exit(backend: Option<&str>, scale: u32) -> ! {
             "config file        = {} (absent or unparseable)",
             p.display()
         ),
-        None => println!("config file        = none (no HOME/XDG_CONFIG_HOME)"),
+        None => println!("config file        = none (no HOME/XDG_CONFIG_HOME/APPDATA)"),
     }
     // Effective values after the config file has been folded in, so this shows what actually applies.
     let effective: Vec<String> = CONFIG_ENV
@@ -3980,6 +4071,26 @@ fn clamp_origin(center: f32, v: f32, p: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    /// typst gets the Markdown file as `/dir/file.md` under the root of its drive.
+    #[cfg(windows)]
+    #[test]
+    fn markdown_paths_for_typst_on_windows() {
+        let dir = super::canonicalize(std::env::temp_dir()).unwrap();
+        let md = dir.join(format!("vv-md-{}.md", std::process::id()));
+        std::fs::write(&md, "# x").unwrap();
+        let root = super::md_root(&md);
+        assert_eq!(root.parent(), None, "a drive root: {}", root.display());
+        assert!(md.starts_with(&root));
+        let typst = super::typst_abs_path(&md);
+        assert!(typst.starts_with('/') && !typst.contains('\\'), "{typst}");
+        assert_eq!(root.join(typst.trim_start_matches('/')), md);
+        assert!(!super::canonicalize(&md)
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(r"\\?\"));
+        let _ = std::fs::remove_file(&md);
+    }
+
     use super::{
         apply_fit, content_bbox, parse_cell_px, parse_key, prefetch_delay, resolve_scale,
         viewport_for, Action, Fit, Keymap, Search, Source, ViewState, PREFETCH_IDLE,

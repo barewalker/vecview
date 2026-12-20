@@ -58,7 +58,7 @@ impl HtmlSource {
     }
 
     fn build(path: &Path, html: &str, user_css: Option<&Path>) -> Result<Self> {
-        let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let abs = crate::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let base =
             Url::from_file_path(&abs).map_err(|()| anyhow!("unusable path: {}", abs.display()))?;
         let layout_width = layout_width();
@@ -137,7 +137,7 @@ impl HtmlSource {
         if let Some(css) = user_css {
             resources.push(css.to_path_buf());
             // Often a link into a dotfiles directory, and that is where edits happen.
-            resources.extend(std::fs::canonicalize(css).ok().filter(|real| real != css));
+            resources.extend(crate::canonicalize(css).ok().filter(|real| real != css));
         }
         Ok(Self {
             doc,
@@ -482,7 +482,7 @@ mod tests {
                 std::fs::create_dir_all(path.parent().unwrap()).unwrap();
                 std::fs::write(path, content).unwrap();
             }
-            Self(std::fs::canonicalize(dir).unwrap())
+            Self(crate::canonicalize(dir).unwrap())
         }
     }
 
