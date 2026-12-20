@@ -36,6 +36,11 @@ bitmap and gets blurry. vecview is a **renderer, not a bitmap viewer**:
 
 ## Installation
 
+vecview runs on Linux, including WSL. Native Windows isn't supported yet: on
+Windows, install it inside WSL (see [Using it on WSL](#using-it-on-wsl-windows-terminal)).
+Native Windows support is planned and tracked in
+[#1](https://github.com/barewalker/vecview/issues/1). macOS is untested.
+
 Install from [crates.io](https://crates.io/crates/vecview) with cargo:
 
 ```bash
@@ -66,7 +71,7 @@ cargo install --path crates/vecview
 ```
 
 Prebuilt Linux x86_64 binaries are attached to the
-[GitHub Releases](https://github.com/barewalker/vecview/releases) (from 0.2.4
+[GitHub Releases](https://github.com/barewalker/vecview/releases) (from 0.3.0
 on). They are built against glibc 2.35, so they run on Ubuntu 22.04 and later, including
 WSL, and they embed libpdfium. If you'd rather not build it yourself:
 
@@ -186,6 +191,9 @@ vv --render paper.pdf --size 700x900 --page 3 -o -    # send page 3 to stdout
 | `k` / `PageUp` / `Backspace` | Previous page |
 | `h` / `l` | First / last page |
 | Mouse wheel | Page navigation (down = next / up = previous) |
+| `/` | Search the document (type, then `Enter`) |
+| `n` / `N` | Next / previous match |
+| `Esc` | Clear the search |
 | `y` | Enter text selection (copy mode) |
 | `e` | Export to PDF (Typst / Markdown only) → `<file>.pdf` |
 | `?` | Show help |
@@ -199,6 +207,21 @@ is **re-tessellated and re-rendered at that resolution**, so the image never
 degrades no matter how far you zoom in (for PDFs, pdfium re-rasterizes the
 viewport equivalently). Use the arrows to pan the magnified region. Multi-page
 documents can be browsed with the page-navigation keys.
+
+#### Search
+
+Press `/`, type, and press `Enter` to search the whole document. Every match on the page is
+highlighted, the current one in orange, and the bottom line shows its number (`3/12`). `n` and
+`N` move to the next and previous match, across pages and zooming in to it if needed; `Esc`
+clears the search. Case is ignored, and a phrase that wraps onto the next line is still found
+(Japanese and Chinese lines join without a space).
+
+Search uses the same text as copy mode, so it works for PDF, Typst, Markdown and HTML, but not
+for a standalone SVG, images, or a PDF that holds its text as pictures. A PDF or HTML file is
+searched in the background, a page at a time. For Typst and Markdown, saving the file marks the
+matches as out of date instead of searching again at once, which would hold up the preview; press
+`n` to search the new version. If you've bound `n` to something else under `[keys]`, that binding
+still applies whenever no search is active.
 
 #### Text selection and copy (copy mode)
 
@@ -222,9 +245,9 @@ clipboard even over SSH or tmux (tmux requires `allow-passthrough on`).
 Supported formats: **PDF** has a text layer natively. **Typst** is displayed as
 SVG (vector quality), and when you enter copy mode the same `.typ` is also
 compiled to PDF in the background, whose glyphs and coordinates drive the
-selection (Typst's SVG turns glyphs into paths and carries no text). **HTML** text can
-be selected as well. A standalone `.svg`, Markdown (`.md`), and images have no text
-layer, so copy mode is unavailable there.
+selection (Typst's SVG turns glyphs into paths and carries no text). **Markdown** works
+the same way, and **HTML** text can be selected as well. A standalone `.svg` and images
+have no text layer, so copy mode is unavailable there.
 
 ### Editor / file-manager integration (yazi / nvim)
 
@@ -399,10 +422,11 @@ Headless GPU rendering requires a Vulkan driver (Mesa RADV/ANV, etc.).
 Implemented: display of SVG / Typst / Markdown / PDF / HTML / PNG / JPEG, live redraw on file changes, Kitty
 (+ tmux placeholder) / Sixel (+ tmux) / Framebuffer output, high-resolution
 vector-quality rendering, interactive zoom and multi-page navigation, text
-selection and copy, correct placement within a tmux pane, and handling of window
+selection and copy, document search, correct placement within a tmux pane, and handling of window
 switching and multiple instances.
 
-Not yet supported / known limitations: faithful rendering of gradients and clip
+Not yet supported / known limitations: native Windows (use WSL; see
+[#1](https://github.com/barewalker/vecview/issues/1)), faithful rendering of gradients and clip
 paths, and the stability of high-frequency image updates on some terminals
 (mitigated by the environment variables above). Framebuffer output has been
 verified on one machine (amdgpu, 3840x2160, 32bpp); other pixel formats are

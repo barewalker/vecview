@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Search.** `/` searches the whole document, `n` / `N` move between matches and `Esc`
+  clears them. Matches are highlighted on the page, case is ignored, and a phrase that wraps
+  onto the next line is still found. Works for PDF, Typst, Markdown and HTML. The keys are
+  `search`, `search_next` and `search_prev` under `[keys]`; a key you bound to something else
+  keeps doing that while no search is active.
+
+### Fixed
+
+- Copy mode now works for Markdown. It used to fail because the `.md` file itself was handed
+  to typst.
+
+### Documentation
+
+- The README now says which platforms vecview runs on: Linux, including WSL. Native Windows
+  isn't supported yet ([#1](https://github.com/barewalker/vecview/issues/1)).
+
 ## [0.3.0] - 2026-12-18
 
 ### Added

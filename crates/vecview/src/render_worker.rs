@@ -120,10 +120,13 @@ pub struct RenderedPage {
     pub seq: u64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Job {
     View { req: ViewRequest, for_display: bool, seq: u64 },
     Text { page: usize },
+    /// Look for `needle` on every page, starting at `from` and wrapping around. An empty needle
+    /// stops the search in progress.
+    Search { seq: u64, needle: Vec<char>, from: usize },
     /// Reopen the document from disk (the file changed).
     Reopen,
     Quit,
@@ -167,6 +170,13 @@ impl RenderWorker {
         let _ = self.tx.send(Job::Text { page });
     }
 
+    /// Look for `needle` (see [`crate::search::needle`]) on every page, starting at `from`. Each page
+    /// is reported as [`Msg::SearchPage`] tagged with `seq`, and a new search replaces the one in
+    /// progress. Pages are searched one at a time between other jobs, so drawing stays responsive.
+    pub fn search(&self, seq: u64, needle: Vec<char>, from: usize) {
+        let _ = self.tx.send(Job::Search { seq, needle, from });
+    }
+
     /// Reopen the document after the file changed.
     pub fn reopen(&self) {
         let _ = self.tx.send(Job::Reopen);
@@ -199,9 +209,12 @@ fn run(path: PathBuf, rx: Receiver<Job>, out: Sender<Msg>) {
     // Exactly one job is carried out per pass, so a display request arriving mid-queue waits for at
     // most the page currently rasterizing.
     let mut queue: Vec<Job> = Vec::new();
+    // The search in progress: its tag, what it looks for, and the pages still to look at.
+    let mut search: Option<(u64, Vec<char>, Vec<usize>)> = None;
 
     loop {
-        if queue.is_empty() {
+        // A search with pages left is work to do, so only wait for a job when there is none.
+        if queue.is_empty() && search.is_none() {
             match rx.recv() {
                 Ok(j) => queue.push(j),
                 // The handle is gone, so the session is over.
@@ -221,6 +234,8 @@ fn run(path: PathBuf, rx: Receiver<Job>, out: Sender<Msg>) {
             // survives. What came after it asks for the new one — typically the redraw that shows
             // the change — and has to be kept.
             queue.drain(..=i);
+            // Its pages belong to the old edition. The caller searches the new one again.
+            search = None;
             match open(&path) {
                 Ok(s) => {
                     let _ = out.send(opened(s.as_ref()));
@@ -236,9 +251,27 @@ fn run(path: PathBuf, rx: Receiver<Job>, out: Sender<Msg>) {
 
         if source.is_none() {
             queue.clear();
+            search = None;
             continue;
         }
         let src = source.as_ref().unwrap().as_ref();
+
+        // Only the newest search counts. Its page order is fixed here, against the document as it
+        // is now, so a reopen that changed the page count is taken into account.
+        if let Some(i) = queue.iter().rposition(|j| matches!(j, Job::Search { .. })) {
+            let Job::Search { seq, needle, from } = queue.remove(i) else {
+                unreachable!("just matched a Search")
+            };
+            queue.retain(|j| !matches!(j, Job::Search { .. }));
+            let pages = src.page_count();
+            let from = from.min(pages.saturating_sub(1));
+            search = None;
+            if pages == 0 {
+                let _ = out.send(Msg::SearchPage { seq, page: 0, hits: Vec::new(), done: true });
+            } else if !needle.is_empty() {
+                search = Some((seq, needle, (from..pages).chain(0..from).collect()));
+            }
+        }
 
         // Newest display request first, and older ones are dropped with it — each is a full redraw
         // of the same view, so an earlier one has nothing left to contribute.
@@ -246,7 +279,7 @@ fn run(path: PathBuf, rx: Receiver<Job>, out: Sender<Msg>) {
             .iter()
             .rposition(|j| matches!(j, Job::View { for_display: true, .. }))
         {
-            let Job::View { req, seq, .. } = queue[i] else {
+            let Job::View { req, seq, .. } = queue[i].clone() else {
                 unreachable!("just matched a display View")
             };
             queue.retain(|j| !matches!(j, Job::View { for_display: true, .. }));
@@ -277,6 +310,21 @@ fn run(path: PathBuf, rx: Receiver<Job>, out: Sender<Msg>) {
                 Err(e) => {
                     let _ = out.send(Msg::WorkerError(format!("{e:#}")));
                 }
+            }
+            continue;
+        }
+
+        // Then one page of the search: the reader is waiting for it, unlike a prefetch.
+        if let Some((seq, needle, pages)) = search.as_mut() {
+            let page = pages.remove(0);
+            let hits = match src.text(page) {
+                Ok(glyphs) => crate::search::find(&glyphs, needle),
+                Err(_) => Vec::new(), // A page without a readable text layer has no matches.
+            };
+            let done = pages.is_empty();
+            let _ = out.send(Msg::SearchPage { seq: *seq, page, hits, done });
+            if done {
+                search = None;
             }
             continue;
         }

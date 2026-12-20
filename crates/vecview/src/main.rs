@@ -31,6 +31,7 @@ use vecview_svg::SvgDocument;
 mod html;
 mod raster;
 mod render_worker;
+mod search;
 
 use render_worker::{RenderWorker, RenderedPage, ViewRequest};
 
@@ -51,6 +52,9 @@ enum Msg {
     Opened { pages: usize, deps: Vec<PathBuf> },
     /// A page's text layer, for copy mode.
     Text { page: usize, glyphs: Vec<vecview_pdf::Glyph> },
+    /// The matches the worker found on one page for the search tagged `seq`. `done` marks the last
+    /// page.
+    SearchPage { seq: u64, page: usize, hits: Vec<search::Match>, done: bool },
     /// The worker failed; shown in the status line rather than aborting the session.
     WorkerError(String),
     /// A line from the typst child's stderr (compile status / errors), shown in our status line
@@ -428,6 +432,8 @@ fn main() -> Result<()> {
     // Where a click landed while the PDF text layer was still being fetched, so the caret can be
     // placed once it arrives.
     let mut pending_click: Option<(u16, u16)> = None;
+    // Tag of the newest search, so results of a replaced one are recognized and dropped.
+    let mut search_seq: u64 = 0;
 
     // Drain the typst child's stderr on a thread and forward each line as a message, so its compile
     // status/errors appear in our status line rather than being written straight to the terminal
@@ -494,6 +500,8 @@ fn main() -> Result<()> {
         copy: None,
         last_viewport: None,
         status: None,
+        search: None,
+        search_input: None,
     };
     // The last drawn (page, mtime). Reading the SVG on every draw changes its atime and re-fires
     // notify (self-trigger), so we skip drawing if the page is the same and the mtime is unchanged.
@@ -642,6 +650,43 @@ fn main() -> Result<()> {
                     if !matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
                         continue;
                     }
+                    // While a query is being typed, every key edits it.
+                    if let Some(mut input) = state.search_input.take() {
+                        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+                        match k.code {
+                            KeyCode::Enter => {
+                                if start_search(
+                                    input,
+                                    true,
+                                    &mut state,
+                                    worker.as_ref(),
+                                    &source,
+                                    &args.file,
+                                    &mut search_seq,
+                                ) {
+                                    dirty = true;
+                                }
+                                overlay_only = true;
+                                continue;
+                            }
+                            KeyCode::Esc => cancel_search_input(&mut state),
+                            KeyCode::Char('c') if ctrl => cancel_search_input(&mut state),
+                            // Deleting past the start closes the prompt, as in vim and less.
+                            KeyCode::Backspace => match input.pop() {
+                                Some(_) => state.search_input = Some(input),
+                                None => cancel_search_input(&mut state),
+                            },
+                            KeyCode::Char('u') if ctrl => state.search_input = Some(String::new()),
+                            KeyCode::Char(c) if !ctrl => {
+                                input.push(c);
+                                state.search_input = Some(input);
+                            }
+                            _ => state.search_input = Some(input),
+                        }
+                        // Only the bottom line changes, so leave the image alone.
+                        draw_overlay_text(backend.as_ref(), &mut state);
+                        continue;
+                    }
                     // While in copy mode, consume keys there (don't let them collide with normal navigation).
                     if let Some(mut cm) = state.copy.take() {
                         match handle_copy_key(&k, &mut cm) {
@@ -661,7 +706,14 @@ fn main() -> Result<()> {
                         }
                         continue;
                     }
-                    match keymap.action(&k) {
+                    // Esc clears the highlighted matches. Checked before the bindings so that a
+                    // reader who bound Esc to quit leaves the search first, not the viewer.
+                    if k.code == KeyCode::Esc && state.search.is_some() && !state.help {
+                        clear_search(&mut state, worker.as_ref());
+                        overlay_only = true;
+                        continue;
+                    }
+                    match keymap.action_in(&k, state.search.is_some()) {
                         Some(Action::Quit) => {
                             quit = true;
                             break;
@@ -696,6 +748,45 @@ fn main() -> Result<()> {
                                     }
                                 }
                                 dirty = true;
+                            }
+                        }
+                        Some(Action::Search) => {
+                            state.search_input = Some(String::new());
+                            draw_overlay_text(backend.as_ref(), &mut state);
+                        }
+                        Some(Action::SearchNext | Action::SearchPrev)
+                            if state.search.as_ref().is_some_and(|s| s.stale) =>
+                        {
+                            let query = state.search.take().map(|s| s.query).unwrap_or_default();
+                            if start_search(
+                                query,
+                                true,
+                                &mut state,
+                                worker.as_ref(),
+                                &source,
+                                &args.file,
+                                &mut search_seq,
+                            ) {
+                                dirty = true;
+                            }
+                            overlay_only = true;
+                        }
+                        Some(a @ (Action::SearchNext | Action::SearchPrev)) => {
+                            let forward = matches!(a, Action::SearchNext);
+                            match state.search.as_mut().map(|s| s.step(forward)) {
+                                Some(true) => {
+                                    if show_match(&mut state) {
+                                        dirty = true;
+                                    } else {
+                                        overlay_only = true;
+                                    }
+                                }
+                                // Nothing found (yet): the status line already says so.
+                                Some(false) => {}
+                                None => {
+                                    state.status = Some("nothing to repeat: search first".to_string());
+                                    overlay_only = true;
+                                }
                             }
                         }
                         Some(Action::ExportPdf) => {
@@ -885,6 +976,17 @@ fn main() -> Result<()> {
                         }
                     }
                 }
+                Msg::SearchPage { seq, page, hits, done } => {
+                    match take_search_page(&mut state, seq, page, hits, done) {
+                        Some((true, _)) => dirty = true,
+                        Some((false, true)) => overlay_only = true,
+                        // Only the count changed.
+                        Some((false, false)) if !state.help && state.search_input.is_none() => {
+                            draw_overlay_text(backend.as_ref(), &mut state)
+                        }
+                        _ => {}
+                    }
+                }
                 Msg::WorkerError(e) => {
                     // A failed job yields no frame, so anything recorded as in flight would stay
                     // recorded forever and those pages would never be asked for again. Clearing is
@@ -952,6 +1054,25 @@ fn main() -> Result<()> {
             if dirty {
                 state.copy = None;
                 cache.clear();
+                // The matches moved with the content. The worker looks again in the background
+                // without moving the view; Typst waits for the reader to ask (see `Search::stale`).
+                if worker.is_some() {
+                    if let Some(s) = state.search.take() {
+                        start_search(
+                            s.query,
+                            false,
+                            &mut state,
+                            worker.as_ref(),
+                            &source,
+                            &args.file,
+                            &mut search_seq,
+                        );
+                    }
+                } else if let Some(s) = state.search.as_mut() {
+                    s.hits.clear();
+                    s.current = None;
+                    s.stale = true;
+                }
             }
         }
 
@@ -999,7 +1120,7 @@ fn main() -> Result<()> {
                     );
                     full_drawn = true;
                 } else if !redraw_overlay(backend.as_ref(), &state, &base_frame)
-                    && state.copy.is_some()
+                    && has_overlay(&state)
                 {
                     // Lightweight copy-mode redraw. Falling back to a full draw is only right when
                     // the selection is what needs repainting; outside copy mode this branch means
@@ -1132,6 +1253,86 @@ struct ViewState {
     last_viewport: Option<[f32; 4]>,
     /// The most recent copy-result message (printed once on the status line).
     status: Option<String>,
+    /// The search whose matches are highlighted, if any.
+    search: Option<Search>,
+    /// The query being typed after `/`. While set, keys go to it.
+    search_input: Option<String>,
+}
+
+/// A search over the whole document and the matches found so far.
+struct Search {
+    /// The query as typed, for the status line.
+    query: String,
+    /// Tags the results that belong to this search; results of an earlier one are ignored.
+    seq: u64,
+    /// (page, rectangles) of every match, ordered by page and then by position on the page.
+    hits: Vec<(usize, search::Match)>,
+    /// Index into `hits` of the match shown as current.
+    current: Option<usize>,
+    /// Every page has been searched.
+    done: bool,
+    /// Move to the first match once one is found. Set for a search the reader started, not for
+    /// one repeated because the document changed.
+    jump: bool,
+    /// The document changed and the matches were dropped, to be looked for again on the next `n`
+    /// or `N`. Used where searching means a full Typst compile on this thread: repeating it on
+    /// every save would hold up the very preview the save is meant to refresh.
+    stale: bool,
+}
+
+impl Search {
+    /// Add one page's matches, keeping `hits` in page order. Returns whether this set the first
+    /// current match and the view should move to it.
+    ///
+    /// Pages are searched from the one in view onwards, wrapping around, so the first page to
+    /// report a match holds the nearest match ahead of the reader.
+    fn add_page(&mut self, page: usize, hits: Vec<search::Match>) -> bool {
+        let at = self.hits.partition_point(|(p, _)| *p < page);
+        let n = hits.len();
+        if let Some(c) = self.current.as_mut() {
+            if *c >= at {
+                *c += n;
+            }
+        }
+        self.hits.splice(at..at, hits.into_iter().map(|h| (page, h)));
+        if self.current.is_none() && n > 0 {
+            self.current = Some(at);
+            return std::mem::take(&mut self.jump);
+        }
+        false
+    }
+
+    /// Make the next (or previous) match current, wrapping around the document.
+    fn step(&mut self, forward: bool) -> bool {
+        let n = self.hits.len();
+        if n == 0 {
+            return false;
+        }
+        self.current = Some(match (self.current, forward) {
+            (None, _) => 0,
+            (Some(c), true) => (c + 1) % n,
+            (Some(c), false) => (c + n - 1) % n,
+        });
+        true
+    }
+
+    /// The status line while the search is active.
+    fn summary(&self) -> String {
+        let more = if self.done { "" } else { "+" };
+        if self.stale {
+            return format!("/{}  document changed: n / N to search again", self.query);
+        }
+        match self.current {
+            Some(c) => format!(
+                "/{}  {}/{}{more}  (n / N next / prev, esc clear)",
+                self.query,
+                c + 1,
+                self.hits.len()
+            ),
+            None if self.done => format!("/{}  not found", self.query),
+            None => format!("/{}  searching...", self.query),
+        }
+    }
 }
 
 /// Text-selection (copy mode) state. `glyphs` is the current page's text layer (reading order),
@@ -1274,6 +1475,11 @@ enum Action {
     EnterCopyMode,
     /// Export the current document to PDF (Typst / Markdown only).
     ExportPdf,
+    /// Type a query to search the document for.
+    Search,
+    /// Go to the next / previous match.
+    SearchNext,
+    SearchPrev,
 }
 
 /// How long input must stay quiet after a draw before a neighbor page is warmed. Comfortably longer
@@ -1327,6 +1533,9 @@ const ACTIONS: &[(&str, Action, &[&str])] = &[
     ("first_page", Action::FirstPage, &["h"]),
     ("last_page", Action::LastPage, &["l"]),
     ("copy_mode", Action::EnterCopyMode, &["y"]),
+    ("search", Action::Search, &["/"]),
+    ("search_next", Action::SearchNext, &["n"]),
+    ("search_prev", Action::SearchPrev, &["N"]),
     ("export_pdf", Action::ExportPdf, &["e"]),
     ("help", Action::ToggleHelp, &["?"]),
     ("quit", Action::Quit, &["q", "ctrl+c"]),
@@ -1335,7 +1544,10 @@ const ACTIONS: &[(&str, Action, &[&str])] = &[
 /// Holds the key (code + whether Ctrl) -> action lookup table, plus the effective bindings for the
 /// help display.
 struct Keymap {
-    lookup: std::collections::HashMap<(KeyCode, bool), Action>,
+    /// Every action bound to a key, in ACTIONS order. A key can do two things: `n` may be both
+    /// "next page" (by the reader's choice) and "next match", and which applies depends on whether
+    /// a search is active.
+    lookup: std::collections::HashMap<(KeyCode, bool), Vec<Action>>,
     /// (config name, actual key strings) in ACTIONS order. For the help display and config reference.
     help: Vec<(&'static str, Vec<String>)>,
 }
@@ -1357,9 +1569,7 @@ impl Keymap {
             };
             for spec in &keys {
                 match parse_key(spec) {
-                    Some(key) => {
-                        lookup.insert(key, *action);
-                    }
+                    Some(key) => lookup.entry(key).or_insert_with(Vec::new).push(*action),
                     None => eprintln!("vecview: unknown key spec {spec:?} ({name})"),
                 }
             }
@@ -1368,10 +1578,24 @@ impl Keymap {
         Keymap { lookup, help }
     }
 
-    /// Return the action corresponding to a key event.
+    /// Return the action corresponding to a key event, with no search active.
+    #[cfg(test)]
     fn action(&self, k: &KeyEvent) -> Option<Action> {
+        self.action_in(k, false)
+    }
+
+    /// Return the action corresponding to a key event. While `searching`, a key bound to a match
+    /// movement does that; otherwise its other binding wins, and the last one bound if several.
+    fn action_in(&self, k: &KeyEvent, searching: bool) -> Option<Action> {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-        self.lookup.get(&(k.code, ctrl)).copied()
+        let actions = self.lookup.get(&(k.code, ctrl))?;
+        let is_match_move = |a: &&Action| matches!(a, Action::SearchNext | Action::SearchPrev);
+        let preferred = if searching {
+            actions.iter().rev().find(is_match_move)
+        } else {
+            actions.iter().rev().find(|a| !is_match_move(a))
+        };
+        preferred.or_else(|| actions.last()).copied()
     }
 }
 
@@ -1631,6 +1855,7 @@ fn apply_action(action: Action, pages: usize, state: &mut ViewState) {
         Action::ToggleHelp => {}
         Action::EnterCopyMode => {}
         Action::ExportPdf => {}
+        Action::Search | Action::SearchNext | Action::SearchPrev => {}
     }
 }
 
@@ -1653,6 +1878,9 @@ fn help_lines(keymap: &Keymap) -> Vec<String> {
     lines.push("    hjkl / arrows  move caret    0 / $   line start / end".to_string());
     lines.push("    g / G          doc start/end space   start/clear selection".to_string());
     lines.push("    enter or y     copy & exit   esc / q cancel".to_string());
+    lines.push(String::new());
+    lines.push("  search:".to_string());
+    lines.push("    type, then enter to search the whole document; n / N move, esc clears".to_string());
     lines.push(String::new());
     let path = config_path()
         .map(|p| p.display().to_string())
@@ -1742,6 +1970,223 @@ fn handle_copy_key(k: &KeyEvent, cm: &mut CopyMode) -> CopyOutcome {
     }
 }
 
+/// Start searching the document for `query`. Returns whether the view moved to a match and needs a
+/// full redraw. `jump` is false when repeating a search after the document changed, so the view
+/// stays where the reader is.
+///
+/// Documents on the render worker are searched there, page by page, and the results arrive as
+/// [`Msg::SearchPage`]. Typst and Markdown are compiled to PDF once and searched here.
+fn start_search(
+    query: String,
+    jump: bool,
+    state: &mut ViewState,
+    worker: Option<&RenderWorker>,
+    source: &Source,
+    file: &Path,
+    seq: &mut u64,
+) -> bool {
+    let needle = search::needle(&query);
+    if needle.is_empty() {
+        clear_search(state, worker);
+        return false;
+    }
+    if matches!(source, Source::Svg(_)) {
+        state.search = None;
+        state.status = Some("an SVG file has no text to search".to_string());
+        return false;
+    }
+    *seq += 1;
+    state.search = Some(Search {
+        query,
+        seq: *seq,
+        hits: Vec::new(),
+        current: None,
+        done: false,
+        jump,
+        stale: false,
+    });
+    if let Some(w) = worker {
+        w.search(*seq, needle, state.page);
+        return false;
+    }
+    // The compile below blocks this thread, so say what is happening first.
+    if let Some(s) = &state.search {
+        use std::io::Write;
+        let (_, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+        let mut out = std::io::stdout().lock();
+        let _ = write!(out, "\x1b[{rows};1H\x1b[2K{}", s.summary());
+        let _ = out.flush();
+    }
+    match typst_search(source, file, &needle) {
+        Ok(mut per_page) => {
+            let n = per_page.len();
+            let from = state.page.min(n.saturating_sub(1));
+            let mut full = false;
+            // Fed in the order the worker would report them, so the same nearest-ahead rule
+            // picks the first current match.
+            for (k, p) in (from..n).chain(0..from).enumerate() {
+                let hits = std::mem::take(&mut per_page[p]);
+                if let Some((f, _)) = take_search_page(state, *seq, p, hits, k + 1 == n) {
+                    full |= f;
+                }
+            }
+            if let Some(s) = state.search.as_mut() {
+                s.done = true; // Also for a document with no pages at all.
+            }
+            full
+        }
+        Err(e) => {
+            state.search = None;
+            state.status = Some(format!("search failed: {e:#}"));
+            false
+        }
+    }
+}
+
+/// Take one page of results for the search tagged `seq`. Returns `None` for results of a search
+/// that is no longer current, otherwise (full redraw needed, overlay redraw needed).
+fn take_search_page(
+    state: &mut ViewState,
+    seq: u64,
+    page: usize,
+    hits: Vec<search::Match>,
+    done: bool,
+) -> Option<(bool, bool)> {
+    let s = state.search.as_mut().filter(|s| s.seq == seq)?;
+    let on_view = page == state.page && !hits.is_empty();
+    let jump = s.add_page(page, hits);
+    s.done |= done;
+    let full = jump && show_match(state);
+    Some((full, on_view || jump))
+}
+
+/// Bring the current match into view. Returns whether that needs a full redraw (another page, or
+/// a pan while zoomed in) rather than just repainting the highlights.
+fn show_match(state: &mut ViewState) -> bool {
+    let Some((page, rects)) = state
+        .search
+        .as_ref()
+        .and_then(|s| s.hits.get(s.current?))
+        .cloned()
+    else {
+        return false;
+    };
+    let mut full = false;
+    if state.page != page {
+        state.page = page;
+        state.center = None;
+        state.copy = None; // Its glyphs belong to the page being left.
+        full = true;
+    }
+    if state.zoom > ZOOM_MIN && !rects.is_empty() {
+        let x0 = rects.iter().map(|r| r[0]).fold(f32::INFINITY, f32::min);
+        let y0 = rects.iter().map(|r| r[1]).fold(f32::INFINITY, f32::min);
+        let x1 = rects.iter().map(|r| r[0] + r[2]).fold(f32::NEG_INFINITY, f32::max);
+        let y1 = rects.iter().map(|r| r[1] + r[3]).fold(f32::NEG_INFINITY, f32::max);
+        let visible = !full
+            && state.last_viewport.is_some_and(|[vx, vy, vw, vh]| {
+                x0 >= vx && y0 >= vy && x1 <= vx + vw && y1 <= vy + vh
+            });
+        if !visible {
+            state.center = Some(((x0 + x1) / 2.0, (y0 + y1) / 2.0));
+            full = true;
+        }
+    }
+    full
+}
+
+/// Drop the search and its highlights.
+fn clear_search(state: &mut ViewState, worker: Option<&RenderWorker>) {
+    if state.search.take().is_some() {
+        if let Some(w) = worker {
+            w.search(0, Vec::new(), 0); // An empty needle stops the worker's search.
+        }
+    }
+    state.status = Some(String::new()); // Blank the status line once.
+}
+
+/// Close the query prompt without searching, leaving any earlier search as it was.
+fn cancel_search_input(state: &mut ViewState) {
+    state.search_input = None;
+    // With a search still active its summary replaces the prompt; otherwise blank the line.
+    if state.search.is_none() {
+        state.status = Some(String::new());
+    }
+}
+
+/// Every page's matches for a Typst or Markdown document, in page order.
+fn typst_search(source: &Source, file: &Path, needle: &[char]) -> Result<Vec<Vec<search::Match>>> {
+    let doc = typst_text_pdf(source, file)?;
+    // usvg's unit per PDF point is the same on every page, so one ratio serves them all.
+    let ratio = svg_ratio(source, &doc, 0);
+    (0..doc.page_count())
+        .map(|p| {
+            let mut glyphs = doc.page_text(p)?;
+            if let Some(r) = ratio {
+                scale_glyphs(&mut glyphs, r);
+            }
+            Ok(search::find(&glyphs, needle))
+        })
+        .collect()
+}
+
+/// Compile a Typst or Markdown document to PDF and open it, for the characters and positions its
+/// SVG pages lack (Typst's SVG turns glyphs into paths). PID-tagged to avoid collisions with
+/// other instances, and removed with the page files on exit.
+fn typst_text_pdf(source: &Source, file: &Path) -> Result<vecview_pdf::Pdf> {
+    let Source::Typst { dir, stem, tag } = source else {
+        bail!("not a Typst or Markdown document");
+    };
+    let pdf_path = dir.join(format!("vecview-{stem}-{tag}-text.pdf"));
+    // Markdown is displayed through the wrapper `spawn_markdown_watch` wrote beside the pages, which
+    // reads the `.md` from anywhere on disk. A `.typ` uses the same project root as the preview, so
+    // assets at the root (leading-slash paths) resolve here too.
+    let (main, root) = match extension(file).as_str() {
+        "md" | "markdown" => (
+            dir.join(format!("vecview-{stem}-{tag}-main.typ")),
+            Some(PathBuf::from("/")),
+        ),
+        _ => (file.to_path_buf(), typst_root(file)),
+    };
+    let mut cmd = Command::new("typst");
+    cmd.arg("compile").arg(&main).arg(&pdf_path).arg("--format").arg("pdf");
+    if let Some(root) = root {
+        cmd.arg("--root").arg(root);
+    }
+    let ok = cmd
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("failed to launch typst compile (text PDF)")?
+        .success();
+    if !ok {
+        bail!("typst compile (text PDF) failed");
+    }
+    vecview_pdf::Pdf::open(&pdf_path).context("cannot open text PDF")
+}
+
+/// The factor from the text PDF's points to the units of page `page` as displayed.
+///
+/// Display uses SVG (usvg), and usvg normalizes the SVG's pt specifications to px at 96dpi, so the
+/// display and viewport are in "pt × 96/72" units while glyph rects are in PDF pt. Unless both are
+/// in the same unit, highlights drift further off the lower/right they go. Taken from the SVG the
+/// renderer actually uses and the PDF page size, independent of usvg's DPI.
+fn svg_ratio(source: &Source, doc: &vecview_pdf::Pdf, page: usize) -> Option<(f32, f32)> {
+    let (pdf_w, pdf_h) = doc.page_size(page).ok()?;
+    let svg = SvgDocument::open(source.page_path(page).to_str()?).ok()?;
+    let pg = svg.render_page(0).ok()?;
+    (pdf_w > 0.0 && pdf_h > 0.0).then(|| (pg.width / pdf_w, pg.height / pdf_h))
+}
+
+fn scale_glyphs(glyphs: &mut [vecview_pdf::Glyph], (rx, ry): (f32, f32)) {
+    for g in glyphs {
+        g.rect[0] *= rx;
+        g.rect[1] *= ry;
+        g.rect[2] *= rx;
+        g.rect[3] *= ry;
+    }
+}
+
 /// Build the text layer (glyphs in reading order) when entering copy mode. For PDF, the open
 /// document; for Typst, temporarily generate a PDF whose pt dimensions match the display SVG and
 /// read that. A standalone SVG has no text layer.
@@ -1754,54 +2199,11 @@ fn build_text_layer(
         // The PDF path doesn't come through here: its document lives on the render worker, so the
         // caller asks that thread for the text layer and receives it as `Msg::Text`.
         Source::Worker { .. } => bail!("the text layer is served by the render worker"),
-        Source::Typst { dir, stem, tag } => {
-            // Typst SVG outlines glyphs into paths and carries no characters, so compile the same
-            // .typ to PDF as well and use its characters + coordinates (pt dimensions match the
-            // SVG). PID-tagged to avoid collisions with other instances.
-            let pdf_path = dir.join(format!("vecview-{stem}-{tag}-text.pdf"));
-            let mut cmd = Command::new("typst");
-            cmd.arg("compile").arg(typ_path).arg(&pdf_path).arg("--format").arg("pdf");
-            // Same project-root resolution as the live preview, so a document whose assets sit at
-            // the project root (leading-slash image paths) still compiles here; otherwise the text
-            // layer fails to build and copy mode can't be entered.
-            if let Some(root) = typst_root(typ_path) {
-                cmd.arg("--root").arg(root);
-            }
-            let ok = cmd
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .context("failed to launch typst compile (text PDF)")?
-                .success();
-            if !ok {
-                bail!("typst compile (text PDF) failed");
-            }
-            let doc = vecview_pdf::Pdf::open(&pdf_path).context("cannot open text PDF")?;
+        Source::Typst { .. } => {
+            let doc = typst_text_pdf(source, typ_path)?;
             let mut glyphs = doc.page_text(page)?;
-            // Display uses SVG (usvg), and usvg normalizes the SVG's pt specifications to px at
-            // 96dpi, so the display and viewport are in "pt × 96/72" units. The glyph rects,
-            // however, are still in PDF pt. Unless both are scaled to the same unit by their page
-            // dimension ratio, the selection highlight drifts further off the lower/right it goes.
-            // Take the ratio directly from the SVG dimensions the renderer actually uses and the
-            // PDF pt dimensions (independent of usvg's DPI).
-            if let Ok((pdf_w, pdf_h)) = doc.page_size(page) {
-                let svg_dims = source
-                    .page_path(page)
-                    .to_str()
-                    .and_then(|p| SvgDocument::open(p).ok())
-                    .and_then(|d| d.render_page(0).ok())
-                    .map(|pg| (pg.width, pg.height));
-                if let Some((sw, sh)) = svg_dims {
-                    if pdf_w > 0.0 && pdf_h > 0.0 {
-                        let (rx, ry) = (sw / pdf_w, sh / pdf_h);
-                        for g in &mut glyphs {
-                            g.rect[0] *= rx;
-                            g.rect[1] *= ry;
-                            g.rect[2] *= rx;
-                            g.rect[3] *= ry;
-                        }
-                    }
-                }
+            if let Some(r) = svg_ratio(source, &doc, page) {
+                scale_glyphs(&mut glyphs, r);
             }
             Ok(glyphs)
         }
@@ -1889,14 +2291,14 @@ fn overlay_selection(rgba: &mut [u8], out_w: u32, out_h: u32, viewport: [f32; 4]
                 }
                 _ => {
                     if let Some(sp) = span {
-                        blend_span(rgba, out_w, out_h, sp, viewport);
+                        blend_span(rgba, out_w, out_h, sp, viewport, SELECTION);
                     }
                     span = Some([gx0, gy0, gx1, gy1]);
                 }
             }
         }
         if let Some(sp) = span {
-            blend_span(rgba, out_w, out_h, sp, viewport);
+            blend_span(rgba, out_w, out_h, sp, viewport, SELECTION);
         }
     }
     // Caret (vertical line).
@@ -1908,8 +2310,21 @@ fn overlay_selection(rgba: &mut [u8], out_w: u32, out_h: u32, viewport: [f32; 4]
     blend_rect(rgba, out_w, out_h, [cx, cy0, cx + cw, cy0 + ch], [255, 40, 40], 0.9);
 }
 
-/// Tint one selection span, given in page coordinates, by projecting it through `viewport` first.
-fn blend_span(rgba: &mut [u8], out_w: u32, out_h: u32, span: [f32; 4], viewport: [f32; 4]) {
+/// Tints (colour, opacity) for the copy-mode selection, search matches and the current match.
+const SELECTION: ([u8; 3], f32) = ([40, 120, 255], 0.38);
+const MATCH: ([u8; 3], f32) = ([255, 210, 0], 0.45);
+const CURRENT_MATCH: ([u8; 3], f32) = ([255, 100, 0], 0.55);
+
+/// Tint one span [x0, y0, x1, y1], given in page coordinates, by projecting it through `viewport`
+/// first.
+fn blend_span(
+    rgba: &mut [u8],
+    out_w: u32,
+    out_h: u32,
+    span: [f32; 4],
+    viewport: [f32; 4],
+    (color, alpha): ([u8; 3], f32),
+) {
     let [vx, vy, vw, vh] = viewport;
     let sx = out_w as f32 / vw.max(1.0);
     let sy = out_h as f32 / vh.max(1.0);
@@ -1919,7 +2334,39 @@ fn blend_span(rgba: &mut [u8], out_w: u32, out_h: u32, span: [f32; 4], viewport:
         (span[2] - vx) * sx,
         (span[3] - vy) * sy,
     ];
-    blend_rect(rgba, out_w, out_h, rect, [40, 120, 255], 0.38);
+    blend_rect(rgba, out_w, out_h, rect, color, alpha);
+}
+
+/// Whether the page in view carries anything drawn over it (search matches, a copy-mode
+/// selection), so that it has to be shown from a clean base frame rather than straight from the
+/// cache.
+fn has_overlay(state: &ViewState) -> bool {
+    state.copy.is_some()
+        || state
+            .search
+            .as_ref()
+            .is_some_and(|s| s.hits.iter().any(|(p, _)| *p == state.page))
+}
+
+/// Draw the search matches on this page, then the copy-mode selection, over a clean frame.
+fn overlay(rgba: &mut [u8], out_w: u32, out_h: u32, viewport: [f32; 4], state: &ViewState) {
+    if let Some(s) = &state.search {
+        for (i, (page, rects)) in s.hits.iter().enumerate() {
+            if *page != state.page {
+                continue;
+            }
+            let tint = if s.current == Some(i) { CURRENT_MATCH } else { MATCH };
+            for r in rects {
+                // A little room around the glyphs, so the tint does not cut into their edges.
+                let pad = r[3] * 0.1;
+                let span = [r[0] - pad, r[1] - pad, r[0] + r[2] + pad, r[1] + r[3] + pad];
+                blend_span(rgba, out_w, out_h, span, viewport, tint);
+            }
+        }
+    }
+    if let Some(cm) = &state.copy {
+        overlay_selection(rgba, out_w, out_h, viewport, cm);
+    }
 }
 
 /// Alpha-blend `color` into the rect [x0,y0,x1,y1] (output pixels) with coefficient `a`.
@@ -1949,17 +2396,20 @@ fn draw_overlay_text(backend: &dyn OutputBackend, state: &mut ViewState) {
     use std::io::Write;
     let _ = backend;
     let (_, rows) = crossterm::terminal::size().unwrap_or((80, 24));
-    let mut out = std::io::stdout().lock();
-    if let Some(msg) = state.status.take() {
-        let _ = write!(out, "\x1b[{rows};1H\x1b[2K{msg}");
-        let _ = out.flush();
+    let line = if let Some(input) = &state.search_input {
+        format!("/{input}")
+    } else if let Some(msg) = state.status.take() {
+        msg
     } else if state.copy.is_some() {
-        let _ = write!(
-            out,
-            "\x1b[{rows};1H\x1b[2K-- COPY: hjkl/arrows move, space select, enter yank, esc cancel --"
-        );
-        let _ = out.flush();
-    }
+        "-- COPY: hjkl/arrows move, space select, enter yank, esc cancel --".to_string()
+    } else if let Some(s) = &state.search {
+        s.summary()
+    } else {
+        return;
+    };
+    let mut out = std::io::stdout().lock();
+    let _ = write!(out, "\x1b[{rows};1H\x1b[2K{line}");
+    let _ = out.flush();
 }
 
 /// Base-image cache (before the selection overlay) used to avoid GPU re-rasterization on caret
@@ -1979,9 +2429,7 @@ struct BaseFrame {
 fn redraw_overlay(backend: &dyn OutputBackend, state: &ViewState, base: &Option<BaseFrame>) -> bool {
     let Some(bf) = base else { return false };
     let mut rgba = bf.rgba.clone();
-    if let Some(cm) = &state.copy {
-        overlay_selection(&mut rgba, bf.out_w, bf.out_h, bf.viewport, cm);
-    }
+    overlay(&mut rgba, bf.out_w, bf.out_h, bf.viewport, state);
     backend.display(&rgba, bf.out_w, bf.out_h).is_ok()
 }
 
@@ -2234,7 +2682,7 @@ fn render_current(
     // the selection has to be overlaid first, but what would be *stored* is the clean page image,
     // which copy mode doesn't alter. Excluding it from storage as well used to mean re-rasterizing
     // the page on entering copy mode, on every flip made while in it, and again on the way out.
-    let servable = state.center.is_none() && state.pending_fit.is_none() && state.copy.is_none();
+    let servable = state.center.is_none() && state.pending_fit.is_none() && !has_overlay(state);
     let cacheable = state.center.is_none() && state.pending_fit.is_none();
     let mtime = page_mtime(source, state.page);
 
@@ -2246,6 +2694,9 @@ fn render_current(
                 state.last_vh = vp[3];
                 state.center = Some((vp[0] + vp[2] / 2.0, vp[1] + vp[3] / 2.0));
                 state.last_viewport = Some(vp);
+                // Nothing is overlaid, so there is no base to keep. One left from an earlier page
+                // would be shown by the next overlay-only redraw in place of this one.
+                *base = None;
                 match backend.display(&frame.rgba, frame.out_w, frame.out_h) {
                     // Match the live SVG/Typst path, which records the drawn (page, mtime); PDF
                     // leaves last_render untouched.
@@ -2273,7 +2724,7 @@ fn render_current(
     // leaves behind, and cached frames are rendered exactly that way), or the cached viewport
     // matches what's on screen. A pan or zoom fails both, and the normal path below then produces a
     // frame that matches the current view.
-    if state.copy.is_some() && state.pending_fit.is_none() {
+    if has_overlay(state) && state.pending_fit.is_none() {
         if let Some(mt) = mtime {
             let hit = cache
                 .get(state.page, mt, out_w, out_h, state.zoom)
@@ -2288,9 +2739,7 @@ fn render_current(
                 state.center = Some((vp[0] + vp[2] / 2.0, vp[1] + vp[3] / 2.0));
                 state.last_viewport = Some(vp);
                 let mut shown = clean.clone();
-                if let Some(cm) = &state.copy {
-                    overlay_selection(&mut shown, fw, fh, vp, cm);
-                }
+                overlay(&mut shown, fw, fh, vp, state);
                 *base = Some(BaseFrame { out_w: fw, out_h: fh, viewport: vp, rgba: clean });
                 if let Err(e) = backend.display(&shown, fw, fh) {
                     eprintln!("vecview: render error: {e:#}");
@@ -2411,16 +2860,16 @@ fn accept_rendered(
         state.last_vh = viewport[3];
         state.center = Some((viewport[0] + viewport[2] / 2.0, viewport[1] + viewport[3] / 2.0));
         state.last_viewport = Some(viewport);
-        let shown = match &state.copy {
-            // In copy mode keep the clean base for later caret moves, and overlay the selection on
-            // a throwaway clone.
-            Some(cm) => {
-                *base = Some(BaseFrame { out_w, out_h, viewport, rgba: rgba.clone() });
-                let mut s = rgba.clone();
-                overlay_selection(&mut s, out_w, out_h, viewport, cm);
-                Some(s)
-            }
-            None => None,
+        // With an overlay, keep the clean base for later caret or match moves, and draw the
+        // overlay on a throwaway clone.
+        let shown = if has_overlay(state) {
+            *base = Some(BaseFrame { out_w, out_h, viewport, rgba: rgba.clone() });
+            let mut s = rgba.clone();
+            overlay(&mut s, out_w, out_h, viewport, state);
+            Some(s)
+        } else {
+            *base = None;
+            None
         };
         let result = match &shown {
             Some(s) => backend.display(s, out_w, out_h),
@@ -2901,16 +3350,15 @@ fn render_and_display(
     state.center = Some((viewport[0] + viewport[2] / 2.0, viewport[1] + viewport[3] / 2.0));
     state.last_viewport = Some(viewport);
 
-    // While in copy mode, cache the base before applying the overlay (reused across subsequent caret moves).
-    if state.copy.is_some() {
+    // With an overlay, keep the clean base (reused across caret and match moves) and draw the
+    // overlay on a throwaway clone.
+    if has_overlay(state) {
         *base = Some(BaseFrame { out_w, out_h, viewport, rgba: rgba.clone() });
-    }
-    if let Some(cm) = &state.copy {
-        // Copy mode overlays the selection on a throwaway clone, keeping `rgba` as the clean base.
         let mut shown = rgba.clone();
-        overlay_selection(&mut shown, out_w, out_h, viewport, cm);
+        overlay(&mut shown, out_w, out_h, viewport, state);
         backend.display(&shown, out_w, out_h)?;
     } else {
+        *base = None;
         backend.display(&rgba, out_w, out_h)?;
     }
     Ok(RenderedFrame { rgba, out_w, out_h, viewport })
@@ -3250,7 +3698,7 @@ fn clamp_origin(center: f32, v: f32, p: f32) -> f32 {
 mod tests {
     use super::{
         apply_fit, content_bbox, parse_cell_px, parse_key, prefetch_delay, resolve_scale,
-        viewport_for, Action, Fit, Keymap, ViewState, PREFETCH_IDLE,
+        viewport_for, Action, Fit, Keymap, Search, ViewState, PREFETCH_IDLE,
     };
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::collections::HashMap;
@@ -3311,6 +3759,61 @@ mod tests {
         assert!(matches!(km.action(&key(KeyCode::Char('k'), false)), Some(Action::PrevPage)));
     }
 
+    #[test]
+    fn n_moves_between_matches_only_while_a_search_is_active() {
+        // A reader who put "next page" on n keeps it until they search.
+        let mut ov = HashMap::new();
+        ov.insert("next_page".to_string(), vec!["n".to_string(), "space".to_string()]);
+        let km = Keymap::build(&ov);
+        let n = key(KeyCode::Char('n'), false);
+        assert!(matches!(km.action_in(&n, false), Some(Action::NextPage)));
+        assert!(matches!(km.action_in(&n, true), Some(Action::SearchNext)));
+        // With the defaults n only ever means "next match".
+        let km = Keymap::build(&HashMap::new());
+        assert!(matches!(km.action_in(&n, false), Some(Action::SearchNext)));
+        assert!(matches!(km.action(&key(KeyCode::Char('/'), false)), Some(Action::Search)));
+    }
+
+    fn search() -> Search {
+        Search {
+            query: "x".to_string(),
+            seq: 1,
+            hits: Vec::new(),
+            current: None,
+            done: false,
+            jump: true,
+            stale: false,
+        }
+    }
+
+    #[test]
+    fn matches_stay_in_page_order_as_pages_arrive_out_of_order() {
+        let m = |x: f32| vec![[x, 0.0, 1.0, 1.0]];
+        let mut s = search();
+        // Searching from page 2 of 4: pages arrive as 2, 3, 0, 1.
+        assert!(!s.add_page(2, vec![]));
+        assert!(s.add_page(3, vec![m(30.0), m(31.0)])); // First match: jump to it.
+        assert_eq!(s.current, Some(0));
+        assert!(!s.add_page(0, vec![m(0.0)])); // Earlier pages shift the current index...
+        assert!(!s.add_page(1, vec![m(10.0)]));
+        assert_eq!(s.current, Some(2)); // ...so it still points at the first match on page 3.
+        let pages: Vec<usize> = s.hits.iter().map(|(p, _)| *p).collect();
+        assert_eq!(pages, [0, 1, 3, 3]);
+        // n and N wrap around the document.
+        assert!(s.step(true) && s.step(true));
+        assert_eq!(s.current, Some(0));
+        assert!(s.step(false));
+        assert_eq!(s.current, Some(3));
+    }
+
+    #[test]
+    fn a_repeated_search_marks_the_match_but_does_not_move() {
+        let mut s = Search { jump: false, ..search() };
+        assert!(!s.add_page(0, vec![vec![[0.0, 0.0, 1.0, 1.0]]]));
+        assert_eq!(s.current, Some(0));
+        assert!(!search().step(true)); // Nothing found: nothing to step to.
+    }
+
     fn path(segments: Vec<PathSegment>) -> DrawCommand {
         DrawCommand::Path(PathData {
             segments,
@@ -3332,6 +3835,8 @@ mod tests {
             copy: None,
             last_viewport: None,
             status: None,
+            search: None,
+            search_input: None,
         }
     }
 
