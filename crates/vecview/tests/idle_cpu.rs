@@ -110,10 +110,19 @@ impl Session {
             assert_eq!(libc::grantpt(fd), 0, "grantpt");
             assert_eq!(libc::unlockpt(fd), 0, "unlockpt");
             let mut name = [0 as libc::c_char; 128];
-            assert_eq!(libc::ptsname_r(fd, name.as_mut_ptr(), name.len()), 0, "ptsname_r");
+            assert_eq!(
+                libc::ptsname_r(fd, name.as_mut_ptr(), name.len()),
+                0,
+                "ptsname_r"
+            );
             let path = std::ffi::CStr::from_ptr(name.as_ptr()).to_str().unwrap();
             let slave = File::options().read(true).write(true).open(path).unwrap();
-            let size = libc::winsize { ws_row: 24, ws_col: 80, ws_xpixel: 640, ws_ypixel: 480 };
+            let size = libc::winsize {
+                ws_row: 24,
+                ws_col: 80,
+                ws_xpixel: 640,
+                ws_ypixel: 480,
+            };
             assert_eq!(libc::ioctl(fd, libc::TIOCSWINSZ, &size), 0, "TIOCSWINSZ");
             (master, slave)
         };
@@ -151,7 +160,11 @@ impl Session {
                 sink.lock().unwrap().extend_from_slice(&buf[..n]);
             }
         });
-        Self { child, master, output }
+        Self {
+            child,
+            master,
+            output,
+        }
     }
 
     fn send(&mut self, bytes: &[u8]) {
@@ -220,7 +233,10 @@ fn assert_quiet(name: &str, arrange: impl FnOnce(&mut Session)) {
     arrange(&mut session);
     std::thread::sleep(Duration::from_millis(500));
     let cpu = session.cpu_percent(Duration::from_secs(2));
-    assert!(cpu < MAX_IDLE_CPU_PERCENT, "{name}: vv used {cpu:.1}% CPU while left alone");
+    assert!(
+        cpu < MAX_IDLE_CPU_PERCENT,
+        "{name}: vv used {cpu:.1}% CPU while left alone"
+    );
 }
 
 #[test]

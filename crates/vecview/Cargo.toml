@@ -26,7 +26,9 @@ anyhow.workspace = true
 notify-debouncer-full.workspace = true
 crossterm.workspace = true
 base64.workspace = true
-ctrlc = "3"
+# "termination": SIGTERM and SIGHUP (the pane or window closing) quit as Ctrl-C does, so the cleanup runs
+# (the control socket, typst's temporary pages).
+ctrlc = { version = "3", features = ["termination"] }
 toml = "0.8"
 # Used for PNG output in headless rendering (--render).
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

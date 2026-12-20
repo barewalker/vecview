@@ -57,8 +57,9 @@ fn rewrite_use_transforms(svg: &str) -> std::borrow::Cow<'_, str> {
     let use_re = USE_RE.get_or_init(|| {
         regex::Regex::new(r#"(?s)<use\b([^>]*?)\s+transform="([^"]*)"([^>]*?)\s*/>"#).unwrap()
     });
-    let nested_re = NESTED_RE
-        .get_or_init(|| regex::Regex::new(r"data:image/svg\+xml;base64,([A-Za-z0-9+/=]+)").unwrap());
+    let nested_re = NESTED_RE.get_or_init(|| {
+        regex::Regex::new(r"data:image/svg\+xml;base64,([A-Za-z0-9+/=]+)").unwrap()
+    });
 
     // 1. Decode the base64 of nested SVG images -> rewrite recursively -> re-encode.
     let with_nested = nested_re.replace_all(svg, |c: &regex::Captures| {
@@ -76,13 +77,13 @@ fn rewrite_use_transforms(svg: &str) -> std::borrow::Cow<'_, str> {
     });
 
     // 2. Wrap this level's <use transform> in a g.
-    let rewritten =
-        use_re.replace_all(&with_nested, |c: &regex::Captures| {
-            format!("<g transform=\"{}\"><use{}{}/></g>", &c[2], &c[1], &c[3])
-        });
+    let rewritten = use_re.replace_all(&with_nested, |c: &regex::Captures| {
+        format!("<g transform=\"{}\"><use{}{}/></g>", &c[2], &c[1], &c[3])
+    });
 
     // If neither stage made any change, return the borrowed value as is.
-    if matches!(with_nested, std::borrow::Cow::Borrowed(_)) && matches!(rewritten, std::borrow::Cow::Borrowed(_))
+    if matches!(with_nested, std::borrow::Cow::Borrowed(_))
+        && matches!(rewritten, std::borrow::Cow::Borrowed(_))
     {
         std::borrow::Cow::Borrowed(svg)
     } else {
@@ -98,7 +99,12 @@ impl Document for SvgDocument {
     fn render_page(&self, _index: usize) -> Result<Page> {
         let size = self.tree.size();
         let mut commands = Vec::new();
-        walk(self.tree.root(), usvg::Transform::identity(), None, &mut commands);
+        walk(
+            self.tree.root(),
+            usvg::Transform::identity(),
+            None,
+            &mut commands,
+        );
         Ok(Page {
             width: size.width(),
             height: size.height(),
@@ -111,13 +117,21 @@ impl Document for SvgDocument {
 /// is the additional transform accumulated from the parent (used for placing nested SVG
 /// images). It is the identity at the top level. `clip` is the rectangle the enclosing
 /// `clip-path`s leave visible, in canvas coordinates (None: nothing clips).
-fn walk(group: &usvg::Group, prefix: usvg::Transform, clip: Option<clip::Rect>, out: &mut Vec<DrawCommand>) {
+fn walk(
+    group: &usvg::Group,
+    prefix: usvg::Transform,
+    clip: Option<clip::Rect>,
+    out: &mut Vec<DrawCommand>,
+) {
     for node in group.children() {
         match node {
             usvg::Node::Group(g) => {
                 let clip = match g.clip_path() {
                     Some(cp) => {
-                        let r = clip::narrow(clip, clip::bounds_of(cp, prefix.pre_concat(g.abs_transform())));
+                        let r = clip::narrow(
+                            clip,
+                            clip::bounds_of(cp, prefix.pre_concat(g.abs_transform())),
+                        );
                         if clip::is_empty(&r) {
                             continue;
                         }
@@ -139,7 +153,12 @@ fn walk(group: &usvg::Group, prefix: usvg::Transform, clip: Option<clip::Rect>, 
 /// while nested SVG (the data:image/svg+xml that typst emits via `image("…​.svg")`) is
 /// imported by traversing its tree and keeping it as vectors (preserving vector quality).
 /// Soft masks/clips on the parent group are not supported.
-fn convert_image(img: &usvg::Image, prefix: usvg::Transform, clip: Option<clip::Rect>, out: &mut Vec<DrawCommand>) {
+fn convert_image(
+    img: &usvg::Image,
+    prefix: usvg::Transform,
+    clip: Option<clip::Rect>,
+    out: &mut Vec<DrawCommand>,
+) {
     if !img.is_visible() {
         return;
     }
@@ -173,7 +192,11 @@ fn convert_image(img: &usvg::Image, prefix: usvg::Transform, clip: Option<clip::
 /// Decodes a raster image into [`ImageData`]. The placement rectangle is the absolute
 /// bounding rectangle (`abs_bounding_box`, axis-aligned) with `prefix` applied. At the top
 /// level, prefix=identity leaves it unchanged.
-fn decode_raster(kind: &usvg::ImageKind, img: &usvg::Image, prefix: usvg::Transform) -> Option<ImageData> {
+fn decode_raster(
+    kind: &usvg::ImageKind,
+    img: &usvg::Image,
+    prefix: usvg::Transform,
+) -> Option<ImageData> {
     let bytes: &[u8] = match kind {
         usvg::ImageKind::JPEG(d)
         | usvg::ImageKind::PNG(d)
@@ -199,7 +222,12 @@ fn map_pt(ts: &usvg::Transform, x: f32, y: f32) -> (f32, f32) {
     (ts.sx * x + ts.kx * y + ts.tx, ts.ky * x + ts.sy * y + ts.ty)
 }
 
-fn push_path(path: &usvg::Path, prefix: usvg::Transform, clip: Option<clip::Rect>, out: &mut Vec<DrawCommand>) {
+fn push_path(
+    path: &usvg::Path,
+    prefix: usvg::Transform,
+    clip: Option<clip::Rect>,
+    out: &mut Vec<DrawCommand>,
+) {
     if !path.is_visible() {
         return;
     }
@@ -236,24 +264,45 @@ fn push_path(path: &usvg::Path, prefix: usvg::Transform, clip: Option<clip::Rect
     match (stroke, dash) {
         (Some(stroke), Some((pattern, offset))) => {
             if let Some(fill) = fill {
-                let data = PathData { segments: segments.clone(), fill: Some(fill), stroke: None };
+                let data = PathData {
+                    segments: segments.clone(),
+                    fill: Some(fill),
+                    stroke: None,
+                };
                 clip::push(data, clip, out);
             }
             // Dashed before clipping, so the dash phase is the one the whole line has.
             let dashed = dash_segments(&segments, &pattern, offset, scale);
             if !dashed.is_empty() {
-                let data = PathData { segments: dashed, fill: None, stroke: Some(stroke) };
+                let data = PathData {
+                    segments: dashed,
+                    fill: None,
+                    stroke: Some(stroke),
+                };
                 clip::push(data, clip, out);
             }
         }
-        (stroke, _) => clip::push(PathData { segments, fill, stroke }, clip, out),
+        (stroke, _) => clip::push(
+            PathData {
+                segments,
+                fill,
+                stroke,
+            },
+            clip,
+            out,
+        ),
     }
 }
 
 /// Splits a path into line segments of "on intervals" according to the dash pattern.
 /// `pattern`/`offset` are in local units, so convert them to canvas units via `scale`.
 /// Curves are flattened to polylines first, then stepped at equal lengths.
-fn dash_segments(segments: &[PathSegment], pattern: &[f32], offset: f32, scale: f32) -> Vec<PathSegment> {
+fn dash_segments(
+    segments: &[PathSegment],
+    pattern: &[f32],
+    offset: f32,
+    scale: f32,
+) -> Vec<PathSegment> {
     let mut pat: Vec<f32> = pattern.iter().map(|v| (v * scale).max(0.0)).collect();
     if pat.len() % 2 == 1 {
         let dup = pat.clone();
@@ -317,7 +366,13 @@ fn flatten(segments: &[PathSegment]) -> Vec<Vec<[f32; 2]>> {
 }
 
 /// Flattens a quadratic/cubic Bezier into a polyline with a fixed subdivision and appends it to `out` (the start point is already present, so only the end side).
-fn flatten_bezier(p0: [f32; 2], ctrl: [[f32; 2]; 2], p3: [f32; 2], quad: bool, out: &mut Vec<[f32; 2]>) {
+fn flatten_bezier(
+    p0: [f32; 2],
+    ctrl: [[f32; 2]; 2],
+    p3: [f32; 2],
+    quad: bool,
+    out: &mut Vec<[f32; 2]>,
+) {
     const N: usize = 16;
     for i in 1..=N {
         let t = i as f32 / N as f32;
@@ -340,7 +395,13 @@ fn flatten_bezier(p0: [f32; 2], ctrl: [[f32; 2]; 2], p3: [f32; 2], quad: bool, o
 }
 
 /// Steps a single polyline by the dash pattern, appending the on intervals to `out` as MoveTo/LineTo.
-fn dash_polyline(poly: &[[f32; 2]], pat: &[f32], period: f32, offset: f32, out: &mut Vec<PathSegment>) {
+fn dash_polyline(
+    poly: &[[f32; 2]],
+    pat: &[f32],
+    period: f32,
+    offset: f32,
+    out: &mut Vec<PathSegment>,
+) {
     // Advance the start position into the pattern.
     let mut t = offset.rem_euclid(period);
     let mut idx = 0;
@@ -394,9 +455,7 @@ fn convert_segments(data: &usvg::tiny_skia_path::Path) -> Vec<PathSegment> {
             S::MoveTo(p) => PathSegment::MoveTo([p.x, p.y]),
             S::LineTo(p) => PathSegment::LineTo([p.x, p.y]),
             S::QuadTo(c, p) => PathSegment::QuadTo([c.x, c.y], [p.x, p.y]),
-            S::CubicTo(c1, c2, p) => {
-                PathSegment::CubicTo([c1.x, c1.y], [c2.x, c2.y], [p.x, p.y])
-            }
+            S::CubicTo(c1, c2, p) => PathSegment::CubicTo([c1.x, c1.y], [c2.x, c2.y], [p.x, p.y]),
             S::Close => PathSegment::Close,
         })
         .collect()

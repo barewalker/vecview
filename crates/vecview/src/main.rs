@@ -29,6 +29,8 @@ use vecview_renderer::Renderer;
 use vecview_svg::SvgDocument;
 
 #[cfg(feature = "html")]
+#[cfg(unix)]
+mod control;
 mod html;
 mod raster;
 mod render_worker;
@@ -52,12 +54,22 @@ enum Msg {
     /// it is made of.
     Opened { pages: usize, deps: Vec<PathBuf> },
     /// A page's text layer, for copy mode.
-    Text { page: usize, glyphs: Vec<vecview_pdf::Glyph> },
+    Text {
+        page: usize,
+        glyphs: Vec<vecview_pdf::Glyph>,
+    },
     /// The matches the worker found on one page for the search tagged `seq`. `done` marks the last
     /// page.
-    SearchPage { seq: u64, page: usize, hits: Vec<search::Match>, done: bool },
+    SearchPage {
+        seq: u64,
+        page: usize,
+        hits: Vec<search::Match>,
+        done: bool,
+    },
     /// The worker failed; shown in the status line rather than aborting the session.
     WorkerError(String),
+    /// Another program asked for this page (0-based) through the control socket (see `control`).
+    GotoPage(usize),
     /// A line from the typst child's stderr (compile status / errors), shown in our status line
     /// instead of being written straight to the terminal (which corrupts the image in tmux splits).
     Typst(String),
@@ -65,7 +77,10 @@ enum Msg {
 
 /// The file's extension in lowercase, or an empty string.
 fn extension(path: &Path) -> String {
-    path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
+    path.extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
 }
 
 /// Whether files with this extension are opened and drawn by the render worker.
@@ -89,7 +104,11 @@ fn worker_engine(ext: &str) -> &'static str {
 }
 
 fn unsupported(ext: &str) -> String {
-    let html = if cfg!(feature = "html") { " / html" } else { "" };
+    let html = if cfg!(feature = "html") {
+        " / html"
+    } else {
+        ""
+    };
     format!("unsupported extension: .{ext} (supported: svg / typ / md / pdf / png / jpg{html})")
 }
 
@@ -104,11 +123,19 @@ enum Source {
     /// output-path collisions, so instances don't fight over or delete each other's files.
     /// `total` is the page count of the current edition (0 until the first compile lands); see
     /// [`typst_current_total`].
-    Typst { dir: PathBuf, stem: String, tag: u32, total: Arc<AtomicUsize> },
+    Typst {
+        dir: PathBuf,
+        stem: String,
+        tag: u32,
+        total: Arc<AtomicUsize>,
+    },
     /// PDF, PNG/JPEG or HTML: opened and drawn by the render worker, reopened on every save.
     /// `deps` are the other files the document is made of (an HTML page's stylesheets and images);
     /// it is shared with the file watcher, which has to recognize them.
-    Worker { file: PathBuf, deps: Arc<Mutex<Vec<PathBuf>>> },
+    Worker {
+        file: PathBuf,
+        deps: Arc<Mutex<Vec<PathBuf>>>,
+    },
 }
 
 impl Source {
@@ -143,7 +170,13 @@ impl Source {
     /// page files of every other edition. Call it once compilation has settled (a debounced
     /// reload), so an edition that is still being written is never mistaken for a stale one.
     fn refresh_typst_pages(&self) {
-        let Source::Typst { dir, stem, tag, total } = self else {
+        let Source::Typst {
+            dir,
+            stem,
+            tag,
+            total,
+        } = self
+        else {
             return;
         };
         let Some(current) = typst_current_total(dir, stem, *tag) else {
@@ -251,7 +284,11 @@ fn current_page_count(source: &Source, doc_pages: usize) -> usize {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "vv", version, about = "vecview - display documents in the terminal at full quality")]
+#[command(
+    name = "vv",
+    version,
+    about = "vecview - display documents in the terminal at full quality"
+)]
 struct Args {
     /// File to display (SVG / Typst .typ / Markdown .md / PDF / HTML / PNG / JPEG).
     file: PathBuf,
@@ -300,6 +337,12 @@ struct Args {
     /// integration, e.g. finding which page holds the text under the cursor.
     #[arg(long)]
     text: bool,
+
+    /// Don't let an editor turn the pages: open no control socket (see "Turning pages from another
+    /// program" in docs/usage.md). For looking at a document while editing its source elsewhere
+    /// without the view jumping to the cursor's page.
+    #[arg(long)]
+    no_follow: bool,
 }
 
 fn main() -> Result<()> {
@@ -380,7 +423,13 @@ fn main() -> Result<()> {
         e if opens_on_worker(e) => {
             let file = std::fs::canonicalize(&args.file).unwrap_or_else(|_| args.file.clone());
             doc_mtime = mtime_of(&file);
-            (Source::Worker { file, deps: Arc::default() }, None)
+            (
+                Source::Worker {
+                    file,
+                    deps: Arc::default(),
+                },
+                None,
+            )
         }
         other => bail!("{}", unsupported(other)),
     };
@@ -410,7 +459,12 @@ fn main() -> Result<()> {
         .find(|(n, _)| *n == "help")
         .and_then(|(_, k)| k.first().cloned())
         .unwrap_or_else(|| "?".to_string());
-    eprintln!("controls: press {help_key} for help (keys can be changed in {})", config_path().map(|p| p.display().to_string()).unwrap_or_default());
+    eprintln!(
+        "controls: press {help_key} for help (keys can be changed in {})",
+        config_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+    );
 
     // File watching (watch the parent directory NonRecursive so atomic renames aren't missed).
     // Changes other than the target source's page files (temp_dir noise, etc.) are ignored.
@@ -476,6 +530,14 @@ fn main() -> Result<()> {
 
     // If a TTY, run interactively (raw mode + key input thread).
     let interactive = std::io::IsTerminal::is_terminal(&std::io::stdout());
+    // Let an editor in another pane or window turn the pages (see `control`). Held to the end of
+    // the session: dropping it removes the socket.
+    #[cfg(unix)]
+    let _control = if interactive && !args.no_follow {
+        control::listen(&args.file, tx.clone(), Msg::GotoPage)
+    } else {
+        None
+    };
     if interactive {
         crossterm::terminal::enable_raw_mode().ok();
         // Detect the terminal cell size now, while we have exclusive stdin in raw mode — it may send
@@ -573,11 +635,12 @@ fn main() -> Result<()> {
     // Over tmux passthrough (placeholder / sixel) transfer is heavy and images pile up on the
     // terminal side, so be more conservative by default. Direct placement is native and light, so
     // a smaller value is fine.
-    let min_frame_default = if backend.name().contains("placeholder") || backend.name().contains("tmux") {
-        200
-    } else {
-        80
-    };
+    let min_frame_default =
+        if backend.name().contains("placeholder") || backend.name().contains("tmux") {
+            200
+        } else {
+            80
+        };
     let min_frame = Duration::from_millis(min_frame_ms(min_frame_default));
     let mut last_draw: Option<Instant> = None;
     let mut pending_full = false; // A full redraw (GPU re-rasterization) is pending.
@@ -803,7 +866,8 @@ fn main() -> Result<()> {
                                 // Nothing found (yet): the status line already says so.
                                 Some(false) => {}
                                 None => {
-                                    state.status = Some("nothing to repeat: search first".to_string());
+                                    state.status =
+                                        Some("nothing to repeat: search first".to_string());
                                     overlay_only = true;
                                 }
                             }
@@ -815,9 +879,7 @@ fn main() -> Result<()> {
                                     state.status =
                                         Some(format!("exported PDF -> {}", out.display()))
                                 }
-                                Err(e) => {
-                                    state.status = Some(format!("PDF export failed: {e:#}"))
-                                }
+                                Err(e) => state.status = Some(format!("PDF export failed: {e:#}")),
                             }
                             overlay_only = true;
                         }
@@ -899,6 +961,15 @@ fn main() -> Result<()> {
                     }
                 }
                 Msg::Reload => reload = true,
+                Msg::GotoPage(p) => {
+                    let p = p.min(pages.saturating_sub(1));
+                    if p != state.page {
+                        state.page = p;
+                        state.center = None;
+                        state.copy = None; // Its glyphs belong to the page being left.
+                        dirty = true;
+                    }
+                }
                 Msg::Typst(line) => {
                     // Surface typst/cmarker output in our status line. Show errors; clear on a clean
                     // compile. Ignore the routine "watching…/writing to…" chatter.
@@ -988,14 +1059,18 @@ fn main() -> Result<()> {
                             }
                             None => {
                                 pending_click = None;
-                                state.status =
-                                    Some("no selectable text on this page".to_string());
+                                state.status = Some("no selectable text on this page".to_string());
                                 overlay_only = true;
                             }
                         }
                     }
                 }
-                Msg::SearchPage { seq, page, hits, done } => {
+                Msg::SearchPage {
+                    seq,
+                    page,
+                    hits,
+                    done,
+                } => {
                     match take_search_page(&mut state, seq, page, hits, done) {
                         Some((true, _)) => dirty = true,
                         Some((false, true)) => overlay_only = true,
@@ -1310,7 +1385,8 @@ impl Search {
                 *c += n;
             }
         }
-        self.hits.splice(at..at, hits.into_iter().map(|h| (page, h)));
+        self.hits
+            .splice(at..at, hits.into_iter().map(|h| (page, h)));
         if self.current.is_none() && n > 0 {
             self.current = Some(at);
             return std::mem::take(&mut self.jump);
@@ -1646,7 +1722,10 @@ fn read_key_overrides() -> std::collections::HashMap<String, Vec<String>> {
     for (action, val) in keys {
         let list: Vec<String> = match val {
             toml::Value::String(s) => vec![s.clone()],
-            toml::Value::Array(a) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
+            toml::Value::Array(a) => a
+                .iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect(),
             _ => continue,
         };
         out.insert(action.clone(), list);
@@ -1775,10 +1854,7 @@ fn warn_unknown_config_keys(table: &toml::Table) {
             continue;
         }
         for key in sub.keys() {
-            if !CONFIG_ENV
-                .iter()
-                .any(|(s, k, _)| s == section && k == key)
-            {
+            if !CONFIG_ENV.iter().any(|(s, k, _)| s == section && k == key) {
                 eprintln!("vecview: config: ignoring unknown key `{key}` in [{section}]");
             }
         }
@@ -1789,7 +1865,10 @@ fn warn_unknown_config_keys(table: &toml::Table) {
 /// Named keys are case-insensitive; single-character keys use the symbol and case as-is.
 fn parse_key(spec: &str) -> Option<(KeyCode, bool)> {
     let spec = spec.trim();
-    let (ctrl, rest) = match spec.strip_prefix("ctrl+").or_else(|| spec.strip_prefix("Ctrl+")) {
+    let (ctrl, rest) = match spec
+        .strip_prefix("ctrl+")
+        .or_else(|| spec.strip_prefix("Ctrl+"))
+    {
         Some(r) => (true, r),
         None => (false, spec),
     };
@@ -1878,10 +1957,7 @@ fn apply_action(action: Action, pages: usize, state: &mut ViewState) {
 /// Generate the shortcut list (help display) from the current keymap. The config names are exactly
 /// the keys under `[keys]` in config.toml, so this doubles as a config reference.
 fn help_lines(keymap: &Keymap) -> Vec<String> {
-    let mut lines = vec![
-        "vecview - keyboard shortcuts".to_string(),
-        String::new(),
-    ];
+    let mut lines = vec!["vecview - keyboard shortcuts".to_string(), String::new()];
     for (name, keys) in &keymap.help {
         lines.push(format!("  {name:<12} {}", keys.join(", ")));
     }
@@ -1896,7 +1972,9 @@ fn help_lines(keymap: &Keymap) -> Vec<String> {
     lines.push("    enter or y     copy & exit   esc / q cancel".to_string());
     lines.push(String::new());
     lines.push("  search:".to_string());
-    lines.push("    type, then enter to search the whole document; n / N move, esc clears".to_string());
+    lines.push(
+        "    type, then enter to search the whole document; n / N move, esc clears".to_string(),
+    );
     lines.push(String::new());
     let path = config_path()
         .map(|p| p.display().to_string())
@@ -2097,8 +2175,14 @@ fn show_match(state: &mut ViewState) -> bool {
     if state.zoom > ZOOM_MIN && !rects.is_empty() {
         let x0 = rects.iter().map(|r| r[0]).fold(f32::INFINITY, f32::min);
         let y0 = rects.iter().map(|r| r[1]).fold(f32::INFINITY, f32::min);
-        let x1 = rects.iter().map(|r| r[0] + r[2]).fold(f32::NEG_INFINITY, f32::max);
-        let y1 = rects.iter().map(|r| r[1] + r[3]).fold(f32::NEG_INFINITY, f32::max);
+        let x1 = rects
+            .iter()
+            .map(|r| r[0] + r[2])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let y1 = rects
+            .iter()
+            .map(|r| r[1] + r[3])
+            .fold(f32::NEG_INFINITY, f32::max);
         let visible = !full
             && state.last_viewport.is_some_and(|[vx, vy, vw, vh]| {
                 x0 >= vx && y0 >= vy && x1 <= vx + vw && y1 <= vy + vh
@@ -2165,7 +2249,11 @@ fn typst_text_pdf(source: &Source, file: &Path) -> Result<vecview_pdf::Pdf> {
         _ => (file.to_path_buf(), typst_root(file)),
     };
     let mut cmd = Command::new("typst");
-    cmd.arg("compile").arg(&main).arg(&pdf_path).arg("--format").arg("pdf");
+    cmd.arg("compile")
+        .arg(&main)
+        .arg(&pdf_path)
+        .arg("--format")
+        .arg("pdf");
     if let Some(root) = root {
         cmd.arg("--root").arg(root);
     }
@@ -2244,7 +2332,9 @@ fn mouse_to_glyph(state: &ViewState, col: u16, row: u16) -> Option<usize> {
     cm.glyphs
         .iter()
         .enumerate()
-        .min_by(|(_, a), (_, b)| glyph_dist2(a.rect, px, py).total_cmp(&glyph_dist2(b.rect, px, py)))
+        .min_by(|(_, a), (_, b)| {
+            glyph_dist2(a.rect, px, py).total_cmp(&glyph_dist2(b.rect, px, py))
+        })
         .map(|(i, _)| i)
 }
 
@@ -2323,7 +2413,14 @@ fn overlay_selection(rgba: &mut [u8], out_w: u32, out_h: u32, viewport: [f32; 4]
     let cy0 = (cr[1] - vy) * sy;
     let ch = cr[3].max(8.0) * sy;
     let cw = (sx * 1.5).max(2.0);
-    blend_rect(rgba, out_w, out_h, [cx, cy0, cx + cw, cy0 + ch], [255, 40, 40], 0.9);
+    blend_rect(
+        rgba,
+        out_w,
+        out_h,
+        [cx, cy0, cx + cw, cy0 + ch],
+        [255, 40, 40],
+        0.9,
+    );
 }
 
 /// Tints (colour, opacity) for the copy-mode selection, search matches and the current match.
@@ -2371,7 +2468,11 @@ fn overlay(rgba: &mut [u8], out_w: u32, out_h: u32, viewport: [f32; 4], state: &
             if *page != state.page {
                 continue;
             }
-            let tint = if s.current == Some(i) { CURRENT_MATCH } else { MATCH };
+            let tint = if s.current == Some(i) {
+                CURRENT_MATCH
+            } else {
+                MATCH
+            };
             for r in rects {
                 // A little room around the glyphs, so the tint does not cut into their edges.
                 let pad = r[3] * 0.1;
@@ -2442,7 +2543,11 @@ struct BaseFrame {
 /// Lightweight redraw when only the copy-mode caret/selection changed. Reuse the most recent base
 /// image and overlay just the selection (no GPU redraw, no SVG reload). Returns false if there's
 /// no cache, and the caller falls back to a full draw.
-fn redraw_overlay(backend: &dyn OutputBackend, state: &ViewState, base: &Option<BaseFrame>) -> bool {
+fn redraw_overlay(
+    backend: &dyn OutputBackend,
+    state: &ViewState,
+    base: &Option<BaseFrame>,
+) -> bool {
     let Some(bf) = base else { return false };
     let mut rgba = bf.rgba.clone();
     overlay(&mut rgba, bf.out_w, bf.out_h, bf.viewport, state);
@@ -2517,7 +2622,12 @@ impl FrameCache {
         if self.entries.len() >= Self::CAP {
             self.entries.remove(0);
         }
-        self.entries.push(CachedFrame { page, mtime, zoom, frame });
+        self.entries.push(CachedFrame {
+            page,
+            mtime,
+            zoom,
+            frame,
+        });
     }
 
     fn clear(&mut self) {
@@ -2531,7 +2641,10 @@ fn page_mtime(source: &Source, page: usize) -> Option<SystemTime> {
     match source {
         Source::Worker { file, deps } => {
             let deps = deps.lock().unwrap();
-            std::iter::once(file).chain(deps.iter()).filter_map(|f| mtime_of(f)).max()
+            std::iter::once(file)
+                .chain(deps.iter())
+                .filter_map(|f| mtime_of(f))
+                .max()
         }
         _ => mtime_of(&source.page_path(page)),
     }
@@ -2564,10 +2677,19 @@ fn render_svg_frame(
     out_h: u32,
     zoom: u32,
 ) -> Result<RenderedFrame> {
-    let doc = SvgDocument::open(svg_path.to_str().ok_or_else(|| anyhow!("path is not UTF-8"))?)?;
+    let doc = SvgDocument::open(
+        svg_path
+            .to_str()
+            .ok_or_else(|| anyhow!("path is not UTF-8"))?,
+    )?;
     let page = doc.render_page(0)?;
     let (rgba, viewport) = rasterize_svg(&page, renderer, out_w, out_h, zoom, None)?;
-    Ok(RenderedFrame { rgba, out_w, out_h, viewport })
+    Ok(RenderedFrame {
+        rgba,
+        out_w,
+        out_h,
+        viewport,
+    })
 }
 
 /// Warm the cache with the neighbors of the current page, nearest first.
@@ -2608,7 +2730,9 @@ fn prefetch_neighbors(
     // just a channel send, so the whole neighborhood costs nothing on this thread.
     if let Some(w) = worker {
         for p in targets {
-            let Some(mt) = page_mtime(source, p) else { continue };
+            let Some(mt) = page_mtime(source, p) else {
+                continue;
+            };
             if cache.get(p, mt, out_w, out_h, state.zoom).is_some() || inflight.contains(&p) {
                 continue;
             }
@@ -2631,7 +2755,9 @@ fn prefetch_neighbors(
 
     // SVG/Typst: rasterize one page inline and report whether to come back for the rest.
     for p in targets {
-        let Some(mt) = page_mtime(source, p) else { continue };
+        let Some(mt) = page_mtime(source, p) else {
+            continue;
+        };
         if cache.get(p, mt, out_w, out_h, state.zoom).is_some() {
             continue;
         }
@@ -2756,7 +2882,12 @@ fn render_current(
                 state.last_viewport = Some(vp);
                 let mut shown = clean.clone();
                 overlay(&mut shown, fw, fh, vp, state);
-                *base = Some(BaseFrame { out_w: fw, out_h: fh, viewport: vp, rgba: clean });
+                *base = Some(BaseFrame {
+                    out_w: fw,
+                    out_h: fh,
+                    viewport: vp,
+                    rgba: clean,
+                });
                 if let Err(e) = backend.display(&shown, fw, fh) {
                     eprintln!("vecview: render error: {e:#}");
                 }
@@ -2874,12 +3005,20 @@ fn accept_rendered(
         state.zoom = zoom;
         state.last_vw = viewport[2];
         state.last_vh = viewport[3];
-        state.center = Some((viewport[0] + viewport[2] / 2.0, viewport[1] + viewport[3] / 2.0));
+        state.center = Some((
+            viewport[0] + viewport[2] / 2.0,
+            viewport[1] + viewport[3] / 2.0,
+        ));
         state.last_viewport = Some(viewport);
         // With an overlay, keep the clean base for later caret or match moves, and draw the
         // overlay on a throwaway clone.
         let shown = if has_overlay(state) {
-            *base = Some(BaseFrame { out_w, out_h, viewport, rgba: rgba.clone() });
+            *base = Some(BaseFrame {
+                out_w,
+                out_h,
+                viewport,
+                rgba: rgba.clone(),
+            });
             let mut s = rgba.clone();
             overlay(&mut s, out_w, out_h, viewport, state);
             Some(s)
@@ -2897,7 +3036,17 @@ fn accept_rendered(
     }
 
     if cacheable {
-        cache.insert(page, mtime, zoom, RenderedFrame { rgba, out_w, out_h, viewport });
+        cache.insert(
+            page,
+            mtime,
+            zoom,
+            RenderedFrame {
+                rgba,
+                out_w,
+                out_h,
+                viewport,
+            },
+        );
     }
     showable
 }
@@ -2936,8 +3085,9 @@ fn fill_letterbox(rgba: &mut [u8], out_w: u32, out_h: u32, viewport: [f32; 4], p
 /// and the output is the actual pixels of `--size`.
 fn render_headless(args: &Args) -> Result<()> {
     let (out_w, out_h) = match args.size.as_deref() {
-        Some(s) => parse_size(s)
-            .ok_or_else(|| anyhow!("invalid --size format (e.g. 800x1000): {s}"))?,
+        Some(s) => {
+            parse_size(s).ok_or_else(|| anyhow!("invalid --size format (e.g. 800x1000): {s}"))?
+        }
         None => bail!("--render requires --size (e.g. --size 800x1000)"),
     };
     let output = args.output.as_deref().unwrap_or("-");
@@ -2963,7 +3113,13 @@ fn render_headless(args: &Args) -> Result<()> {
 /// Headlessly run a one-shot Typst compile (`typst compile`) to generate SVG and draw the
 /// requested page. The output is created in the temp directory as `vv-render-<stem>-<pid>-{p}.svg`
 /// and cleaned up after drawing.
-fn render_typ_headless(file: &Path, page: usize, out_w: u32, out_h: u32, zoom: u32) -> Result<Vec<u8>> {
+fn render_typ_headless(
+    file: &Path,
+    page: usize,
+    out_w: u32,
+    out_h: u32,
+    zoom: u32,
+) -> Result<Vec<u8>> {
     if which_typst().is_none() {
         bail!("typst is not on PATH. Typst rendering requires typst.");
     }
@@ -2974,7 +3130,13 @@ fn render_typ_headless(file: &Path, page: usize, out_w: u32, out_h: u32, zoom: u
 
 /// Headlessly render one page of a Markdown file: generate a temp typst wrapper that renders it via
 /// the cmarker package, compile it, and draw the page. Same cleanup as the typst path.
-fn render_md_headless(file: &Path, page: usize, out_w: u32, out_h: u32, zoom: u32) -> Result<Vec<u8>> {
+fn render_md_headless(
+    file: &Path,
+    page: usize,
+    out_w: u32,
+    out_h: u32,
+    zoom: u32,
+) -> Result<Vec<u8>> {
     if which_typst().is_none() {
         bail!("typst is not on PATH. Markdown rendering uses typst + the cmarker package.");
     }
@@ -2986,7 +3148,15 @@ fn render_md_headless(file: &Path, page: usize, out_w: u32, out_h: u32, zoom: u3
     std::fs::write(&wrapper, cmarker_wrapper_src(file)?)
         .context("failed to write markdown wrapper")?;
     // --root "/" so typst may read the .md (and absolute-path images) outside the temp dir.
-    compile_typst_headless(&wrapper, Some(Path::new("/")), stem, page, out_w, out_h, zoom)
+    compile_typst_headless(
+        &wrapper,
+        Some(Path::new("/")),
+        stem,
+        page,
+        out_w,
+        out_h,
+        zoom,
+    )
 }
 
 /// Shared by [`render_typ_headless`] / [`render_md_headless`]: compile `main` with `typst compile`
@@ -3024,7 +3194,10 @@ fn compile_typst_headless(
         let prefix = format!("vv-render-{stem}-{tag}-");
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for e in rd.flatten() {
-                if e.file_name().to_str().is_some_and(|n| n.starts_with(&prefix)) {
+                if e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(&prefix))
+                {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
@@ -3037,7 +3210,10 @@ fn compile_typst_headless(
     let page_svg = dir.join(format!("vv-render-{stem}-{tag}-{}.svg", page + 1));
     if !page_svg.exists() {
         cleanup();
-        bail!("page out of range, or SVG was not generated: page {}", page + 1);
+        bail!(
+            "page out of range, or SVG was not generated: page {}",
+            page + 1
+        );
     }
     let renderer = Renderer::new().context("renderer initialization")?;
     let res = render_svg_file(&page_svg, &renderer, out_w, out_h, zoom);
@@ -3058,7 +3234,9 @@ fn cmarker_wrapper_src(md: &Path) -> Result<String> {
     // page navigation (j/k, PageUp/Down) can flip through, instead of one giant scroll-only page.
     // VECVIEW_MD_PAGE overrides: "auto" = single continuous page; otherwise a typst paper name
     // (e.g. "a4", "us-letter").
-    let page_set = match std::env::var("VECVIEW_MD_PAGE").ok().map(|s| s.trim().to_ascii_lowercase())
+    let page_set = match std::env::var("VECVIEW_MD_PAGE")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
     {
         Some(s) if s == "auto" => "#set page(width: 21cm, height: auto, margin: 1.5cm)".to_string(),
         Some(s) if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') => {
@@ -3075,11 +3253,14 @@ fn cmarker_wrapper_src(md: &Path) -> Result<String> {
 }
 
 /// Open an SVG file and draw it to RGBA at the page-center, given-zoom viewport (shared by headless).
-fn render_svg_file(path: &Path, renderer: &Renderer, out_w: u32, out_h: u32, zoom: u32) -> Result<Vec<u8>> {
-    let doc = SvgDocument::open(
-        path.to_str()
-            .ok_or_else(|| anyhow!("path is not UTF-8"))?,
-    )?;
+fn render_svg_file(
+    path: &Path,
+    renderer: &Renderer,
+    out_w: u32,
+    out_h: u32,
+    zoom: u32,
+) -> Result<Vec<u8>> {
+    let doc = SvgDocument::open(path.to_str().ok_or_else(|| anyhow!("path is not UTF-8"))?)?;
     let page = doc.render_page(0)?;
     let pw = page.width.max(1.0);
     let ph = page.height.max(1.0);
@@ -3186,7 +3367,11 @@ fn spawn_typst_watch(typ: &Path) -> Result<(Source, Child)> {
     let template = dir.join(format!("vecview-{stem}-{tag}-{{p}}-of-{{t}}.svg"));
 
     let mut cmd = Command::new("typst");
-    cmd.arg("watch").arg(typ).arg(&template).arg("--format").arg("svg");
+    cmd.arg("watch")
+        .arg(typ)
+        .arg(&template)
+        .arg("--format")
+        .arg("svg");
     // Set typst's project root so leading-slash image paths (e.g. `image("/analysis/x.svg")`)
     // resolve against the project root rather than the document's own directory (typst's default).
     if let Some(root) = typst_root(typ) {
@@ -3198,7 +3383,15 @@ fn spawn_typst_watch(typ: &Path) -> Result<(Source, Child)> {
         .spawn()
         .context("failed to launch typst watch")?;
 
-    Ok((Source::Typst { dir, stem, tag, total: Arc::new(AtomicUsize::new(0)) }, child))
+    Ok((
+        Source::Typst {
+            dir,
+            stem,
+            tag,
+            total: Arc::new(AtomicUsize::new(0)),
+        },
+        child,
+    ))
 }
 
 /// Launch a live Markdown preview. Writes a temp typst wrapper that renders the `.md` via the
@@ -3237,7 +3430,15 @@ fn spawn_markdown_watch(md: &Path) -> Result<(Source, Child)> {
         .spawn()
         .context("failed to launch typst watch (markdown)")?;
 
-    Ok((Source::Typst { dir, stem, tag, total: Arc::new(AtomicUsize::new(0)) }, child))
+    Ok((
+        Source::Typst {
+            dir,
+            stem,
+            tag,
+            total: Arc::new(AtomicUsize::new(0)),
+        },
+        child,
+    ))
 }
 
 /// Export a Typst or Markdown document to PDF via `typst compile`. Markdown is wrapped with the
@@ -3275,8 +3476,8 @@ fn dump_text(file: &Path, ext: &str) -> Result<()> {
         "pdf" => None,
         "typ" | "md" | "markdown" => {
             let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("vv");
-            let out = std::env::temp_dir()
-                .join(format!("vv-text-{stem}-{}.pdf", std::process::id()));
+            let out =
+                std::env::temp_dir().join(format!("vv-text-{stem}-{}.pdf", std::process::id()));
             export_to_pdf(file, ext, &out)?;
             Some(out)
         }
@@ -3395,13 +3596,21 @@ fn render_and_display(
     state.last_vw = viewport[2];
     state.last_vh = viewport[3];
     // Save the clamped viewport center so subsequent panning doesn't break at the edges.
-    state.center = Some((viewport[0] + viewport[2] / 2.0, viewport[1] + viewport[3] / 2.0));
+    state.center = Some((
+        viewport[0] + viewport[2] / 2.0,
+        viewport[1] + viewport[3] / 2.0,
+    ));
     state.last_viewport = Some(viewport);
 
     // With an overlay, keep the clean base (reused across caret and match moves) and draw the
     // overlay on a throwaway clone.
     if has_overlay(state) {
-        *base = Some(BaseFrame { out_w, out_h, viewport, rgba: rgba.clone() });
+        *base = Some(BaseFrame {
+            out_w,
+            out_h,
+            viewport,
+            rgba: rgba.clone(),
+        });
         let mut shown = rgba.clone();
         overlay(&mut shown, out_w, out_h, viewport, state);
         backend.display(&shown, out_w, out_h)?;
@@ -3409,7 +3618,12 @@ fn render_and_display(
         *base = None;
         backend.display(&rgba, out_w, out_h)?;
     }
-    Ok(RenderedFrame { rgba, out_w, out_h, viewport })
+    Ok(RenderedFrame {
+        rgba,
+        out_w,
+        out_h,
+        viewport,
+    })
 }
 
 /// Determine the resolution (pixels) to rasterize at.
@@ -3598,8 +3812,12 @@ fn content_bbox(page: &Page) -> Option<[f32; 4]> {
             }
         }
     }
-    (min_x.is_finite() && max_x > min_x && max_y > min_y)
-        .then_some([min_x, min_y, max_x - min_x, max_y - min_y])
+    (min_x.is_finite() && max_x > min_x && max_y > min_y).then_some([
+        min_x,
+        min_y,
+        max_x - min_x,
+        max_y - min_y,
+    ])
 }
 
 /// Zoom and center that fit the content boundary `bbox`. Width = full left-right, Height = full
@@ -3629,7 +3847,15 @@ pub(crate) fn fit_zoom_center(
 }
 
 /// Set `state`'s zoom/center to fit the content boundary `bbox`.
-fn apply_fit(fit: Fit, bbox: [f32; 4], pw: f32, ph: f32, out_w: u32, out_h: u32, state: &mut ViewState) {
+fn apply_fit(
+    fit: Fit,
+    bbox: [f32; 4],
+    pw: f32,
+    ph: f32,
+    out_w: u32,
+    out_h: u32,
+    state: &mut ViewState,
+) {
     let (zoom, center) = fit_zoom_center(fit, bbox, pw, ph, out_w, out_h);
     state.zoom = zoom;
     state.center = Some(center);
@@ -3640,10 +3866,18 @@ fn probe_and_exit(backend: Option<&str>, scale: u32) -> ! {
     let b = detect_backend(backend);
     println!("backend            = {}", b.name());
     println!("scale (SS factor)  = {scale}");
-    println!("TMUX env           = {}", std::env::var_os("TMUX").is_some());
+    println!(
+        "TMUX env           = {}",
+        std::env::var_os("TMUX").is_some()
+    );
     match config_path() {
-        Some(p) if config_table().is_some() => println!("config file        = {} (loaded)", p.display()),
-        Some(p) => println!("config file        = {} (absent or unparseable)", p.display()),
+        Some(p) if config_table().is_some() => {
+            println!("config file        = {} (loaded)", p.display())
+        }
+        Some(p) => println!(
+            "config file        = {} (absent or unparseable)",
+            p.display()
+        ),
         None => println!("config file        = none (no HOME/XDG_CONFIG_HOME)"),
     }
     // Effective values after the config file has been folded in, so this shows what actually applies.
@@ -3692,7 +3926,9 @@ fn probe_and_exit(backend: Option<&str>, scale: u32) -> ! {
         crossterm::terminal::disable_raw_mode().ok();
     }
     match detected {
-        Some((dw, dh)) => println!("detected cell(px)  = {dw} x {dh}  <- TIOCGWINSZ / CSI 16t query / VECVIEW_CELL_PX"),
+        Some((dw, dh)) => println!(
+            "detected cell(px)  = {dw} x {dh}  <- TIOCGWINSZ / CSI 16t query / VECVIEW_CELL_PX"
+        ),
         None => println!("detected cell(px)  = none (using fallback)"),
     }
     let (w, h) = available_area(b.name(), scale);
@@ -3756,7 +3992,8 @@ mod tests {
     /// Write an empty page file `name` in `dir`, dated `age_s` seconds ago.
     fn page_file(dir: &std::path::Path, name: &str, age_s: u64) {
         let f = std::fs::File::create(dir.join(name)).unwrap();
-        f.set_modified(std::time::SystemTime::now() - Duration::from_secs(age_s)).unwrap();
+        f.set_modified(std::time::SystemTime::now() - Duration::from_secs(age_s))
+            .unwrap();
     }
 
     /// A fresh, empty directory for one test, removed when dropped.
@@ -3815,7 +4052,10 @@ mod tests {
         let src = typst_source(dir.path());
         src.refresh_typst_pages();
         assert_eq!(src.page_count(), 2);
-        assert_eq!(src.page_path(1), dir.path().join("vecview-doc-7-2-of-2.svg"));
+        assert_eq!(
+            src.page_path(1),
+            dir.path().join("vecview-doc-7-2-of-2.svg")
+        );
         assert!(!dir.path().join("vecview-doc-7-3-of-3.svg").exists());
         assert!(dir.path().join("vecview-doc-8-1-of-3.svg").exists());
         assert!(dir.path().join("vecview-doc-7-text.pdf").exists());
@@ -3847,20 +4087,50 @@ mod tests {
     fn default_bindings_match_request() {
         // Defaults: arrows = pan, j/k = next/previous page, h/l = first/last page.
         let km = Keymap::build(&HashMap::new());
-        assert!(matches!(km.action(&key(KeyCode::Up, false)), Some(Action::Pan(0.0, -1.0))));
-        assert!(matches!(km.action(&key(KeyCode::Down, false)), Some(Action::Pan(0.0, 1.0))));
-        assert!(matches!(km.action(&key(KeyCode::Left, false)), Some(Action::Pan(-1.0, 0.0))));
-        assert!(matches!(km.action(&key(KeyCode::Right, false)), Some(Action::Pan(1.0, 0.0))));
-        assert!(matches!(km.action(&key(KeyCode::Char('j'), false)), Some(Action::NextPage)));
-        assert!(matches!(km.action(&key(KeyCode::Char('k'), false)), Some(Action::PrevPage)));
-        assert!(matches!(km.action(&key(KeyCode::Char('h'), false)), Some(Action::FirstPage)));
-        assert!(matches!(km.action(&key(KeyCode::Char('l'), false)), Some(Action::LastPage)));
-        assert!(matches!(km.action(&key(KeyCode::Char('c'), true)), Some(Action::Quit)));
+        assert!(matches!(
+            km.action(&key(KeyCode::Up, false)),
+            Some(Action::Pan(0.0, -1.0))
+        ));
+        assert!(matches!(
+            km.action(&key(KeyCode::Down, false)),
+            Some(Action::Pan(0.0, 1.0))
+        ));
+        assert!(matches!(
+            km.action(&key(KeyCode::Left, false)),
+            Some(Action::Pan(-1.0, 0.0))
+        ));
+        assert!(matches!(
+            km.action(&key(KeyCode::Right, false)),
+            Some(Action::Pan(1.0, 0.0))
+        ));
+        assert!(matches!(
+            km.action(&key(KeyCode::Char('j'), false)),
+            Some(Action::NextPage)
+        ));
+        assert!(matches!(
+            km.action(&key(KeyCode::Char('k'), false)),
+            Some(Action::PrevPage)
+        ));
+        assert!(matches!(
+            km.action(&key(KeyCode::Char('h'), false)),
+            Some(Action::FirstPage)
+        ));
+        assert!(matches!(
+            km.action(&key(KeyCode::Char('l'), false)),
+            Some(Action::LastPage)
+        ));
+        assert!(matches!(
+            km.action(&key(KeyCode::Char('c'), true)),
+            Some(Action::Quit)
+        ));
         // Esc is not bound to quit: it is the copy-mode cancel key, and a stray extra Esc after
         // leaving copy mode must not close the viewer.
         assert!(km.action(&key(KeyCode::Esc, false)).is_none());
         // The old hjkl pan is unassigned by default (h/l are different actions, j/k are pages).
-        assert!(matches!(km.action(&key(KeyCode::Char('j'), false)), Some(Action::NextPage)));
+        assert!(matches!(
+            km.action(&key(KeyCode::Char('j'), false)),
+            Some(Action::NextPage)
+        ));
     }
 
     #[test]
@@ -3869,17 +4139,26 @@ mod tests {
         let mut ov = HashMap::new();
         ov.insert("next_page".to_string(), vec!["space".to_string()]);
         let km = Keymap::build(&ov);
-        assert!(matches!(km.action(&key(KeyCode::Char(' '), false)), Some(Action::NextPage)));
+        assert!(matches!(
+            km.action(&key(KeyCode::Char(' '), false)),
+            Some(Action::NextPage)
+        ));
         assert!(km.action(&key(KeyCode::Char('j'), false)).is_none());
         // prev_page, which wasn't overridden, stays at the default k.
-        assert!(matches!(km.action(&key(KeyCode::Char('k'), false)), Some(Action::PrevPage)));
+        assert!(matches!(
+            km.action(&key(KeyCode::Char('k'), false)),
+            Some(Action::PrevPage)
+        ));
     }
 
     #[test]
     fn n_moves_between_matches_only_while_a_search_is_active() {
         // A reader who put "next page" on n keeps it until they search.
         let mut ov = HashMap::new();
-        ov.insert("next_page".to_string(), vec!["n".to_string(), "space".to_string()]);
+        ov.insert(
+            "next_page".to_string(),
+            vec!["n".to_string(), "space".to_string()],
+        );
         let km = Keymap::build(&ov);
         let n = key(KeyCode::Char('n'), false);
         assert!(matches!(km.action_in(&n, false), Some(Action::NextPage)));
@@ -3887,7 +4166,10 @@ mod tests {
         // With the defaults n only ever means "next match".
         let km = Keymap::build(&HashMap::new());
         assert!(matches!(km.action_in(&n, false), Some(Action::SearchNext)));
-        assert!(matches!(km.action(&key(KeyCode::Char('/'), false)), Some(Action::Search)));
+        assert!(matches!(
+            km.action(&key(KeyCode::Char('/'), false)),
+            Some(Action::Search)
+        ));
     }
 
     fn search() -> Search {
@@ -3924,7 +4206,10 @@ mod tests {
 
     #[test]
     fn a_repeated_search_marks_the_match_but_does_not_move() {
-        let mut s = Search { jump: false, ..search() };
+        let mut s = Search {
+            jump: false,
+            ..search()
+        };
         assert!(!s.add_page(0, vec![vec![[0.0, 0.0, 1.0, 1.0]]]));
         assert_eq!(s.current, Some(0));
         assert!(!search().step(true)); // Nothing found: nothing to step to.
@@ -3969,8 +4254,14 @@ mod tests {
         let glyphs = vec![
             glyph('a', 0.0, 0.0),
             glyph('b', 8.0, 0.0),
-            vecview_pdf::Glyph { ch: '\r', rect: [0.0, 0.0, 0.0, 0.0] },
-            vecview_pdf::Glyph { ch: '\n', rect: [0.0, 0.0, 0.0, 0.0] },
+            vecview_pdf::Glyph {
+                ch: '\r',
+                rect: [0.0, 0.0, 0.0, 0.0],
+            },
+            vecview_pdf::Glyph {
+                ch: '\n',
+                rect: [0.0, 0.0, 0.0, 0.0],
+            },
             glyph('c', 0.0, 20.0),
             glyph('d', 8.0, 20.0),
         ];
@@ -4054,7 +4345,15 @@ mod tests {
         // Page 1000x1000 into 1000x1000 output (s0=1). Content [200,300,600,400].
         // Width fit: s=out_w/bw=1000/600=1.667 -> zoom=167%, center = content center (500,500).
         let mut s = state();
-        apply_fit(Fit::Width, [200.0, 300.0, 600.0, 400.0], 1000.0, 1000.0, 1000, 1000, &mut s);
+        apply_fit(
+            Fit::Width,
+            [200.0, 300.0, 600.0, 400.0],
+            1000.0,
+            1000.0,
+            1000,
+            1000,
+            &mut s,
+        );
         assert_eq!(s.zoom, 167);
         assert_eq!(s.center, Some((500.0, 500.0)));
     }
@@ -4063,7 +4362,15 @@ mod tests {
     fn fit_height_fills_output_height() {
         // Height fit: s=out_h/bh=1000/400=2.5 -> zoom=250%, center = content center.
         let mut s = state();
-        apply_fit(Fit::Height, [200.0, 300.0, 600.0, 400.0], 1000.0, 1000.0, 1000, 1000, &mut s);
+        apply_fit(
+            Fit::Height,
+            [200.0, 300.0, 600.0, 400.0],
+            1000.0,
+            1000.0,
+            1000,
+            1000,
+            &mut s,
+        );
         assert_eq!(s.zoom, 250);
         assert_eq!(s.center, Some((500.0, 500.0)));
     }
@@ -4104,8 +4411,14 @@ mod tests {
     #[test]
     fn prefetch_waits_out_the_idle_period_then_runs() {
         let long_ago = Some(PREFETCH_IDLE * 2);
-        assert_eq!(prefetch_delay(true, true, false, false, None), Some(Duration::ZERO));
-        assert_eq!(prefetch_delay(true, true, false, false, long_ago), Some(Duration::ZERO));
+        assert_eq!(
+            prefetch_delay(true, true, false, false, None),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            prefetch_delay(true, true, false, false, long_ago),
+            Some(Duration::ZERO)
+        );
         let recent = Duration::from_millis(20);
         assert_eq!(
             prefetch_delay(true, true, false, false, Some(recent)),
@@ -4119,10 +4432,26 @@ mod tests {
         // event loop's wait return at once with nothing to do, spinning a core: help or copy mode
         // staying open is how that used to happen.
         let idle = Some(PREFETCH_IDLE * 2);
-        assert_eq!(prefetch_delay(false, true, false, false, idle), None, "nothing pending");
-        assert_eq!(prefetch_delay(true, false, false, false, idle), None, "window hidden");
-        assert_eq!(prefetch_delay(true, true, true, false, idle), None, "draw pending");
-        assert_eq!(prefetch_delay(true, true, false, true, idle), None, "help or copy mode");
+        assert_eq!(
+            prefetch_delay(false, true, false, false, idle),
+            None,
+            "nothing pending"
+        );
+        assert_eq!(
+            prefetch_delay(true, false, false, false, idle),
+            None,
+            "window hidden"
+        );
+        assert_eq!(
+            prefetch_delay(true, true, true, false, idle),
+            None,
+            "draw pending"
+        );
+        assert_eq!(
+            prefetch_delay(true, true, false, true, idle),
+            None,
+            "help or copy mode"
+        );
     }
 
     #[test]

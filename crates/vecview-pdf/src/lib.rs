@@ -58,7 +58,10 @@ fn bind() -> Result<Box<dyn PdfiumLibraryBindings>> {
                 Ok(b) => return Ok(b),
                 // Fall through to the search below rather than failing outright: an installed
                 // library is still a better outcome than no PDF support.
-                Err(e) => eprintln!("vecview: bundled libpdfium failed to bind ({}): {e}", path.display()),
+                Err(e) => eprintln!(
+                    "vecview: bundled libpdfium failed to bind ({}): {e}",
+                    path.display()
+                ),
             },
             Err(e) => eprintln!("vecview: bundled libpdfium unavailable: {e}"),
         }
@@ -138,7 +141,13 @@ impl Pdf {
     /// Rasterizes the viewport rectangle `[x, y, w, h]` (page coordinates, top-left origin,
     /// Y downward, units of pt) of page `index` into `out_w × out_h` pixels and returns RGBA8.
     /// The caller must keep the aspect ratio matched to out (the viewport's w:h = out_w:out_h).
-    pub fn render(&self, index: usize, viewport: [f32; 4], out_w: u32, out_h: u32) -> Result<Vec<u8>> {
+    pub fn render(
+        &self,
+        index: usize,
+        viewport: [f32; 4],
+        out_w: u32,
+        out_h: u32,
+    ) -> Result<Vec<u8>> {
         let page = self.page(index)?;
         let [vx, vy, vw, _vh] = viewport;
         let s = out_w as f32 / vw.max(1.0); // pixels/point.
@@ -207,7 +216,12 @@ impl Pdf {
                 Ok(b) => {
                     let (left, right) = (b.left().value, b.right().value);
                     let (top, bottom) = (b.top().value, b.bottom().value); // In PDF, top > bottom.
-                    [left, ph - top, (right - left).max(0.0), (top - bottom).max(0.0)]
+                    [
+                        left,
+                        ph - top,
+                        (right - left).max(0.0),
+                        (top - bottom).max(0.0),
+                    ]
                 }
                 Err(_) => [0.0, 0.0, 0.0, 0.0],
             };

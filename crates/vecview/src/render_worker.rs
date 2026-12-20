@@ -122,11 +122,21 @@ pub struct RenderedPage {
 
 #[derive(Clone)]
 enum Job {
-    View { req: ViewRequest, for_display: bool, seq: u64 },
-    Text { page: usize },
+    View {
+        req: ViewRequest,
+        for_display: bool,
+        seq: u64,
+    },
+    Text {
+        page: usize,
+    },
     /// Look for `needle` on every page, starting at `from` and wrapping around. An empty needle
     /// stops the search in progress.
-    Search { seq: u64, needle: Vec<char>, from: usize },
+    Search {
+        seq: u64,
+        needle: Vec<char>,
+        from: usize,
+    },
     /// Reopen the document from disk (the file changed).
     Reopen,
     Quit,
@@ -155,14 +165,22 @@ impl RenderWorker {
     /// ordinal can be treated as stale.
     pub fn show(&mut self, req: ViewRequest) -> u64 {
         self.seq += 1;
-        let _ = self.tx.send(Job::View { req, for_display: true, seq: self.seq });
+        let _ = self.tx.send(Job::View {
+            req,
+            for_display: true,
+            seq: self.seq,
+        });
         self.seq
     }
 
     /// Request a frame to warm the cache. Never displayed directly, and dropped by the worker
     /// whenever a display request is waiting.
     pub fn prefetch(&self, req: ViewRequest) {
-        let _ = self.tx.send(Job::View { req, for_display: false, seq: 0 });
+        let _ = self.tx.send(Job::View {
+            req,
+            for_display: false,
+            seq: 0,
+        });
     }
 
     /// Request a page's text layer (copy mode).
@@ -267,7 +285,12 @@ fn run(path: PathBuf, rx: Receiver<Job>, out: Sender<Msg>) {
             let from = from.min(pages.saturating_sub(1));
             search = None;
             if pages == 0 {
-                let _ = out.send(Msg::SearchPage { seq, page: 0, hits: Vec::new(), done: true });
+                let _ = out.send(Msg::SearchPage {
+                    seq,
+                    page: 0,
+                    hits: Vec::new(),
+                    done: true,
+                });
             } else if !needle.is_empty() {
                 search = Some((seq, needle, (from..pages).chain(0..from).collect()));
             }
@@ -275,14 +298,27 @@ fn run(path: PathBuf, rx: Receiver<Job>, out: Sender<Msg>) {
 
         // Newest display request first, and older ones are dropped with it — each is a full redraw
         // of the same view, so an earlier one has nothing left to contribute.
-        if let Some(i) = queue
-            .iter()
-            .rposition(|j| matches!(j, Job::View { for_display: true, .. }))
-        {
+        if let Some(i) = queue.iter().rposition(|j| {
+            matches!(
+                j,
+                Job::View {
+                    for_display: true,
+                    ..
+                }
+            )
+        }) {
             let Job::View { req, seq, .. } = queue[i].clone() else {
                 unreachable!("just matched a display View")
             };
-            queue.retain(|j| !matches!(j, Job::View { for_display: true, .. }));
+            queue.retain(|j| {
+                !matches!(
+                    j,
+                    Job::View {
+                        for_display: true,
+                        ..
+                    }
+                )
+            });
             emit_view(src, &out, req, true, seq);
             continue;
         }
@@ -322,7 +358,12 @@ fn run(path: PathBuf, rx: Receiver<Job>, out: Sender<Msg>) {
                 Err(_) => Vec::new(), // A page without a readable text layer has no matches.
             };
             let done = pages.is_empty();
-            let _ = out.send(Msg::SearchPage { seq: *seq, page, hits, done });
+            let _ = out.send(Msg::SearchPage {
+                seq: *seq,
+                page,
+                hits,
+                done,
+            });
             if done {
                 search = None;
             }
@@ -339,7 +380,10 @@ fn run(path: PathBuf, rx: Receiver<Job>, out: Sender<Msg>) {
 }
 
 fn opened(src: &dyn PageSource) -> Msg {
-    Msg::Opened { pages: src.page_count(), deps: src.dependencies() }
+    Msg::Opened {
+        pages: src.page_count(),
+        deps: src.dependencies(),
+    }
 }
 
 fn emit_view(
@@ -437,7 +481,10 @@ fn open(path: &Path) -> Result<Box<dyn PageSource>> {
     }
     #[cfg(feature = "html")]
     if crate::html::is_html_ext(&ext) {
-        return Ok(Box::new(crate::html::HtmlSource::open(path, crate::html_css_path().as_deref())?));
+        return Ok(Box::new(crate::html::HtmlSource::open(
+            path,
+            crate::html_css_path().as_deref(),
+        )?));
     }
     let doc = vecview_pdf::Pdf::open(path).context("cannot open PDF")?;
     Ok(Box::new(PdfSource { doc }))
@@ -465,16 +512,32 @@ mod tests {
         };
         let (tx, rx) = mpsc::channel();
         let (out, results) = mpsc::channel();
-        tx.send(Job::View { req, for_display: true, seq: 1 }).unwrap();
+        tx.send(Job::View {
+            req,
+            for_display: true,
+            seq: 1,
+        })
+        .unwrap();
         tx.send(Job::Reopen).unwrap();
-        tx.send(Job::View { req, for_display: true, seq: 2 }).unwrap();
+        tx.send(Job::View {
+            req,
+            for_display: true,
+            seq: 2,
+        })
+        .unwrap();
         drop(tx);
         run(file.clone(), rx, out);
         std::fs::remove_file(&file).unwrap();
 
         let drawn: Vec<u64> = results
             .iter()
-            .filter_map(|m| if let Msg::Rendered(p) = m { Some(p.seq) } else { None })
+            .filter_map(|m| {
+                if let Msg::Rendered(p) = m {
+                    Some(p.seq)
+                } else {
+                    None
+                }
+            })
             .collect();
         assert_eq!(drawn, [2]);
     }

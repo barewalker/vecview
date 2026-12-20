@@ -93,7 +93,12 @@ impl PageSource for RasterSource {
         for (row, src) in part.buffer().chunks_exact(dw as usize * 3).enumerate() {
             let start = ((y as usize + row) * out_w as usize + x as usize) * 4;
             let dst = &mut out[start..start + dw as usize * 4];
-            for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<3>().0) {
+            for (d, s) in dst
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<3>().0)
+            {
                 d[..3].copy_from_slice(s);
             }
         }
@@ -117,7 +122,9 @@ fn span(origin: f32, len: f32, out: u32, image: f64) -> Option<(u32, u32, f64, f
     let (origin, len) = (f64::from(origin), f64::from(len).max(f64::MIN_POSITIVE));
     let scale = f64::from(out) / len;
     let d0 = ((-origin) * scale).round().clamp(0.0, f64::from(out));
-    let d1 = ((image - origin) * scale).round().clamp(0.0, f64::from(out));
+    let d1 = ((image - origin) * scale)
+        .round()
+        .clamp(0.0, f64::from(out));
     if d1 <= d0 {
         return None;
     }
@@ -133,7 +140,9 @@ mod tests {
     /// Left half red, right half blue.
     fn two_tone(w: u32, h: u32) -> RasterSource {
         let px = (0..h)
-            .flat_map(|_| (0..w).flat_map(move |x| if x < w / 2 { [255, 0, 0] } else { [0, 0, 255] }))
+            .flat_map(|_| {
+                (0..w).flat_map(move |x| if x < w / 2 { [255, 0, 0] } else { [0, 0, 255] })
+            })
             .collect();
         RasterSource {
             rgb: fir::images::Image::from_vec_u8(w, h, px, fir::PixelType::U8x3).unwrap(),
@@ -148,7 +157,9 @@ mod tests {
     #[test]
     fn whole_image_fills_its_place_and_nothing_else() {
         // 40x20 image into 40x40: bands of 10 rows above and below stay untouched.
-        let out = two_tone(40, 20).render(0, [0.0, -10.0, 40.0, 40.0], 40, 40).unwrap();
+        let out = two_tone(40, 20)
+            .render(0, [0.0, -10.0, 40.0, 40.0], 40, 40)
+            .unwrap();
         assert_eq!(at(&out, 40, 5, 9), [255, 255, 255, 255]);
         assert_eq!(at(&out, 40, 5, 10), [255, 0, 0, 255]);
         assert_eq!(at(&out, 40, 35, 29), [0, 0, 255, 255]);
@@ -157,19 +168,30 @@ mod tests {
 
     #[test]
     fn zoomed_view_shows_only_its_part() {
-        let out = two_tone(40, 20).render(0, [30.0, 5.0, 10.0, 10.0], 100, 100).unwrap();
-        assert!(out.as_chunks::<4>().0.iter().all(|p| *p == [0, 0, 255, 255]));
+        let out = two_tone(40, 20)
+            .render(0, [30.0, 5.0, 10.0, 10.0], 100, 100)
+            .unwrap();
+        assert!(out
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [0, 0, 255, 255]));
     }
 
     #[test]
     fn view_outside_the_image_is_blank() {
-        let out = two_tone(40, 20).render(0, [100.0, 0.0, 10.0, 10.0], 8, 8).unwrap();
+        let out = two_tone(40, 20)
+            .render(0, [100.0, 0.0, 10.0, 10.0], 8, 8)
+            .unwrap();
         assert!(out.iter().all(|&b| b == 255));
     }
 
     #[test]
     fn transparency_becomes_white() {
         let img = image::RgbaImage::from_raw(3, 1, vec![0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 128]);
-        assert_eq!(over_white(&img.unwrap()), [255, 255, 255, 0, 0, 0, 127, 127, 127]);
+        assert_eq!(
+            over_white(&img.unwrap()),
+            [255, 255, 255, 0, 0, 0, 127, 127, 127]
+        );
     }
 }

@@ -88,7 +88,12 @@ impl OutputBackend for FramebufferBackend {
             .read(true)
             .write(true)
             .open(&self.path)
-            .map_err(|e| anyhow!("cannot open {} (check the video group/permissions): {e}", self.path))?;
+            .map_err(|e| {
+                anyhow!(
+                    "cannot open {} (check the video group/permissions): {e}",
+                    self.path
+                )
+            })?;
 
         let fb = unsafe { read_fb_info(file.as_raw_fd()) }?;
 
@@ -231,7 +236,9 @@ mod tests {
         let fb = bgra_info(2, 2, 8); // stride == width*4
         let mut dst = vec![0u8; 16];
         // First pixel is RGBA(10,20,30,40).
-        let rgba = vec![10, 20, 30, 40, /* remaining 3px */ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let rgba = vec![
+            10, 20, 30, 40, /* remaining 3px */ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
         blit(&mut dst, &rgba, 2, 2, &fb);
         // BGRA order: dst[0]=B(30), [1]=G(20), [2]=R(10), [3]=A(40).
         assert_eq!(&dst[0..4], &[30, 20, 10, 40]);

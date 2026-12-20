@@ -36,9 +36,8 @@ impl SixelBackend {
         // shows a placeholder ("SIXEL IMAGE (WxH)") with no picture. So the default is passthrough.
         // In environments where native works, you can try it with VECVIEW_SIXEL_NATIVE=1 (requires
         // sixel in client_termfeatures).
-        let native = tmux
-            && std::env::var_os("VECVIEW_SIXEL_NATIVE").is_some()
-            && tmux_supports_sixel();
+        let native =
+            tmux && std::env::var_os("VECVIEW_SIXEL_NATIVE").is_some() && tmux_supports_sixel();
         Self {
             in_tmux: tmux,
             passthrough: tmux && !native,

@@ -56,7 +56,9 @@ fn render_svg_to_png() {
     let s = lw as f32 / page.width;
     let vh = lh as f32 / s;
     let lb_vp = [0.0, (page.height - vh) / 2.0, page.width, vh];
-    let lb = renderer.render(&page, lw, lh, lb_vp).expect("letterbox render");
+    let lb = renderer
+        .render(&page, lw, lh, lb_vp)
+        .expect("letterbox render");
     image::save_buffer(lb_png, &lb, lw, lh, image::ColorType::Rgba8).expect("save lb png");
     eprintln!("saved: {lb_png} ({lw}x{lh}) viewport={lb_vp:?}");
 }

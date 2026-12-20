@@ -59,7 +59,8 @@ impl HtmlSource {
 
     fn build(path: &Path, html: &str, user_css: Option<&Path>) -> Result<Self> {
         let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let base = Url::from_file_path(&abs).map_err(|()| anyhow!("unusable path: {}", abs.display()))?;
+        let base =
+            Url::from_file_path(&abs).map_err(|()| anyhow!("unusable path: {}", abs.display()))?;
         let layout_width = layout_width();
         let page_height = (layout_width as f32 * PAGE_RATIO).round();
 
@@ -75,7 +76,12 @@ impl HtmlSource {
             base_url: Some(base.to_string()),
             ua_stylesheets,
             net_provider: Some(files.clone()),
-            viewport: Some(Viewport::new(layout_width, page_height as u32, 1.0, ColorScheme::Light)),
+            viewport: Some(Viewport::new(
+                layout_width,
+                page_height as u32,
+                1.0,
+                ColorScheme::Light,
+            )),
             ..Default::default()
         };
         let mut doc = HtmlDocument::from_html(html, config);
@@ -92,15 +98,22 @@ impl HtmlSource {
         }
 
         let (width, height) = {
-            let root = doc.try_root_element().ok_or_else(|| anyhow!("the HTML document is empty"))?;
+            let root = doc
+                .try_root_element()
+                .ok_or_else(|| anyhow!("the HTML document is empty"))?;
             let (size, over) = (root.final_layout().size, root.scrollable_overflow());
             // Content wider than the layout width would be cut off with no way to reach it.
-            let w = size.width.max(over.x1 as f32).clamp(1.0, layout_width as f32 * 4.0);
+            let w = size
+                .width
+                .max(over.x1 as f32)
+                .clamp(1.0, layout_width as f32 * 4.0);
             (w.ceil(), size.height.max(over.y1 as f32).max(1.0).ceil())
         };
 
         if text_is_invisible(&doc) {
-            bail!("no usable font found (HTML needs libfontconfig and at least one font installed)");
+            bail!(
+                "no usable font found (HTML needs libfontconfig and at least one font installed)"
+            );
         }
 
         let mut scene = Scene::new();
@@ -115,18 +128,33 @@ impl HtmlSource {
         };
 
         let pages = paginate(height, page_height, &unbreakable(&doc));
-        let page_height = if pages.len() == 1 { height } else { page_height };
+        let page_height = if pages.len() == 1 {
+            height
+        } else {
+            page_height
+        };
         let mut resources = files.requested.lock().unwrap().clone();
         if let Some(css) = user_css {
             resources.push(css.to_path_buf());
             // Often a link into a dotfiles directory, and that is where edits happen.
             resources.extend(std::fs::canonicalize(css).ok().filter(|real| real != css));
         }
-        Ok(Self { doc, scene, background, width, pages, page_height, resources })
+        Ok(Self {
+            doc,
+            scene,
+            background,
+            width,
+            pages,
+            page_height,
+            resources,
+        })
     }
 
     fn page(&self, page: usize) -> Result<(f32, f32)> {
-        self.pages.get(page).copied().ok_or_else(|| anyhow!("no such page: {}", page + 1))
+        self.pages
+            .get(page)
+            .copied()
+            .ok_or_else(|| anyhow!("no such page: {}", page + 1))
     }
 }
 
@@ -142,14 +170,27 @@ impl PageSource for HtmlSource {
     fn render(&self, page: usize, viewport: [f32; 4], out_w: u32, out_h: u32) -> Result<Vec<u8>> {
         let (top, bottom) = self.page(page)?;
         let [vx, vy, vw, _] = viewport.map(f64::from);
-        let to_output = Affine::scale(f64::from(out_w) / vw) * Affine::translate((-vx, -vy - f64::from(top)));
+        let to_output =
+            Affine::scale(f64::from(out_w) / vw) * Affine::translate((-vx, -vy - f64::from(top)));
         let all = Rect::new(0.0, 0.0, f64::from(out_w), f64::from(out_h));
-        let slice = Rect::new(0.0, f64::from(top), f64::from(self.width), f64::from(bottom));
+        let slice = Rect::new(
+            0.0,
+            f64::from(top),
+            f64::from(self.width),
+            f64::from(bottom),
+        );
         guard(|| {
             render_to_buffer::<VelloCpuImageRenderer, _>(
                 |p| {
                     for color in [Color::WHITE, self.background] {
-                        p.fill(Fill::NonZero, Affine::IDENTITY, color, None, &all, Default::default());
+                        p.fill(
+                            Fill::NonZero,
+                            Affine::IDENTITY,
+                            color,
+                            None,
+                            &all,
+                            Default::default(),
+                        );
                     }
                     p.push_clip_layer(Fill::NonZero, to_output, &slice);
                     p.append_scene(self.scene.clone(), to_output);
@@ -169,9 +210,19 @@ impl PageSource for HtmlSource {
                 ink = Some(ink.map_or(r, |i| i.union(r)));
             }
         }
-        let ink = ink?.intersect(Rect::new(0.0, f64::from(top), f64::from(self.width), f64::from(bottom)));
+        let ink = ink?.intersect(Rect::new(
+            0.0,
+            f64::from(top),
+            f64::from(self.width),
+            f64::from(bottom),
+        ));
         (ink.width() > 0.0 && ink.height() > 0.0).then(|| {
-            [ink.x0 as f32, ink.y0 as f32 - top, ink.width() as f32, ink.height() as f32]
+            [
+                ink.x0 as f32,
+                ink.y0 as f32 - top,
+                ink.width() as f32,
+                ink.height() as f32,
+            ]
         })
     }
 
@@ -179,16 +230,23 @@ impl PageSource for HtmlSource {
         let (top, bottom) = self.page(page)?;
         let mut out = Vec::new();
         for_each_node(&self.doc, &mut |node| {
-            let Some((text, x0, y0)) = inline_text(node) else { return };
+            let Some((text, x0, y0)) = inline_text(node) else {
+                return;
+            };
             for line in text.layout.lines() {
                 let m = line.metrics();
-                let (y, h) = (y0 + m.block_min_coord, m.block_max_coord - m.block_min_coord);
+                let (y, h) = (
+                    y0 + m.block_min_coord,
+                    m.block_max_coord - m.block_min_coord,
+                );
                 if y + h / 2.0 < top || y + h / 2.0 >= bottom {
                     continue;
                 }
                 for cluster in line.runs().flat_map(|r| r.clusters().collect::<Vec<_>>()) {
                     let range = cluster.text_range();
-                    let Some(s) = text.text.get(range.clone()) else { continue };
+                    let Some(s) = text.text.get(range.clone()) else {
+                        continue;
+                    };
                     if s.is_empty() || text.is_inline_box_char(range.start) {
                         continue;
                     }
@@ -275,7 +333,9 @@ impl NetProvider for LocalFiles {
     fn fetch(&self, _doc_id: usize, request: Request, handler: Box<dyn NetHandler>) {
         let url = request.url.to_string();
         if request.url.scheme() == "data" {
-            let decoded = data_url::DataUrl::process(&url).ok().and_then(|d| d.decode_to_vec().ok());
+            let decoded = data_url::DataUrl::process(&url)
+                .ok()
+                .and_then(|d| d.decode_to_vec().ok());
             return match decoded {
                 Some((bytes, _)) => handler.bytes(url, bytes.into()),
                 None => handler.error(url, "malformed data: URL".to_string()),
@@ -305,7 +365,9 @@ impl NetProvider for LocalFiles {
 fn for_each_node(doc: &HtmlDocument, f: &mut dyn FnMut(&Node)) {
     let mut stack: Vec<NodeId> = doc.try_root_element().map(|n| n.id).into_iter().collect();
     while let Some(id) = stack.pop() {
-        let Some(node) = doc.get_node(id) else { continue };
+        let Some(node) = doc.get_node(id) else {
+            continue;
+        };
         f(node);
         // Layout children rather than DOM children: they leave out `display: none` and include the
         // anonymous boxes that hold loose text.
@@ -323,7 +385,11 @@ fn inline_text(node: &Node) -> Option<(&blitz_dom::node::TextLayout, f32, f32)> 
     let text = node.element_data()?.inline_layout_data.as_ref()?;
     let (origin, l) = (node.absolute_position(0.0, 0.0), node.final_layout());
     let x = origin.x + l.border.left + l.padding.left + text.content_box_subpixel_offset.x;
-    let y = origin.y + l.border.top + l.padding.top + text.content_box_subpixel_offset.y + text.block_offset;
+    let y = origin.y
+        + l.border.top
+        + l.padding.top
+        + text.content_box_subpixel_offset.y
+        + text.block_offset;
     Some((text, x, y))
 }
 
@@ -356,7 +422,10 @@ fn unbreakable(doc: &HtmlDocument) -> Vec<Rect> {
                 ));
             }
         }
-        if node.element_data().is_some_and(|e| e.image_data().is_some()) {
+        if node
+            .element_data()
+            .is_some_and(|e| e.image_data().is_some())
+        {
             let (o, s) = (node.absolute_position(0.0, 0.0), node.final_layout().size);
             out.push(Rect::new(
                 f64::from(o.x),
@@ -468,14 +537,23 @@ mod tests {
                       <link rel=stylesheet href=https://example.invalid/b.css>\
                       <img src=missing.png><div></div>",
                 ),
-                ("css/a.css", b"@import 'c.css'; body { margin: 0 } img { display: none }"),
-                ("css/c.css", b"div { width: 100%; height: 100px; background: #f00 }"),
+                (
+                    "css/a.css",
+                    b"@import 'c.css'; body { margin: 0 } img { display: none }",
+                ),
+                (
+                    "css/c.css",
+                    b"div { width: 100%; height: 100px; background: #f00 }",
+                ),
             ],
         );
         let src = HtmlSource::open(&dir.0.join("t.html"), None).unwrap();
         let mut deps = src.dependencies();
         deps.sort();
-        assert_eq!(deps, ["css/a.css", "css/c.css", "missing.png"].map(|f| dir.0.join(f)));
+        assert_eq!(
+            deps,
+            ["css/a.css", "css/c.css", "missing.png"].map(|f| dir.0.join(f))
+        );
 
         assert_eq!(src.page_count(), 1);
         let (w, h) = src.page_size(0).unwrap();

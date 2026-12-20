@@ -153,6 +153,30 @@ joins them: a line break is a space between words and nothing between two
 Japanese or Chinese characters. The nvim plugin uses it to find the page that
 holds the text under the cursor.
 
+### Turning pages from another program (control socket)
+
+An interactive vv listens on a Unix socket named after the file it shows, so an
+editor in another pane — of any multiplexer or terminal, or in another terminal
+window — can find it from the file alone and keep it on the page being edited.
+Both must run on the same machine as the same user.
+
+- Socket: `$XDG_RUNTIME_DIR/vecview/<hash>.sock`, or
+  `${TMPDIR:-/tmp}/vecview-$USER/<hash>.sock` without `XDG_RUNTIME_DIR`. The
+  directory is private to the user (mode 700).
+- `<hash>`: the 32-bit FNV-1a hash of the file's canonical (symlink-free)
+  absolute path, as 8 lowercase hex digits.
+- Protocol: lines of text. `page N` shows page N (1-based; past the end shows
+  the last page). Other lines are ignored; nothing is sent back.
+- A second vv on the same file takes the socket over; a vv removes it on exit.
+- `vv --no-follow <file>` opens no socket: nothing outside can turn its pages.
+
+```bash
+printf 'page 3\n' | socat - UNIX-CONNECT:"$XDG_RUNTIME_DIR/vecview/<hash>.sock"
+```
+
+The nvim plugin uses it to make a `vv doc.typ` in the next pane follow the
+cursor (see [examples/nvim](../examples/nvim/)).
+
 ## Editor / file-manager integration (yazi / nvim)
 
 Integration plugins built on top of `vv --render` (headless PNG output) are

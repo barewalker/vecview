@@ -32,13 +32,19 @@ pub fn find(glyphs: &[Glyph], needle: &[char]) -> Vec<Match> {
     if needle.is_empty() {
         return Vec::new();
     }
-    let hay: Vec<(char, Option<usize>)> =
-        layout(glyphs).into_iter().map(|(c, g)| (fold(c), g)).collect();
+    let hay: Vec<(char, Option<usize>)> = layout(glyphs)
+        .into_iter()
+        .map(|(c, g)| (fold(c), g))
+        .collect();
 
     let mut out = Vec::new();
     let mut at = 0;
     while at + needle.len() <= hay.len() {
-        if hay[at..at + needle.len()].iter().map(|&(c, _)| c).eq(needle.iter().copied()) {
+        if hay[at..at + needle.len()]
+            .iter()
+            .map(|&(c, _)| c)
+            .eq(needle.iter().copied())
+        {
             let indices = hay[at..at + needle.len()].iter().filter_map(|&(_, g)| g);
             out.push(spans(glyphs, indices));
             at += needle.len();
@@ -142,17 +148,26 @@ mod tests {
         let mut out = Vec::new();
         for (row, line) in lines.iter().enumerate() {
             for (col, ch) in line.chars().enumerate() {
-                out.push(Glyph { ch, rect: [col as f32 * 10.0, row as f32 * 20.0, 10.0, 12.0] });
+                out.push(Glyph {
+                    ch,
+                    rect: [col as f32 * 10.0, row as f32 * 20.0, 10.0, 12.0],
+                });
             }
             // pdfium reports the break as control characters with no rectangle.
-            out.push(Glyph { ch: '\n', rect: [0.0; 4] });
+            out.push(Glyph {
+                ch: '\n',
+                rect: [0.0; 4],
+            });
         }
         out
     }
 
     #[test]
     fn ignores_case_and_extra_spaces() {
-        let hits = find(&page(&["The  Quick fox", "the quick dog"]), &needle(" the   QUICK "));
+        let hits = find(
+            &page(&["The  Quick fox", "the quick dog"]),
+            &needle(" the   QUICK "),
+        );
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0], vec![[0.0, 0.0, 100.0, 12.0]]);
         assert_eq!(hits[1], vec![[0.0, 20.0, 90.0, 12.0]]);
@@ -160,8 +175,14 @@ mod tests {
 
     #[test]
     fn a_phrase_wrapped_onto_the_next_line_is_found() {
-        let english = find(&page(&["see the vector", "quality here"]), &needle("vector quality"));
-        assert_eq!(english, vec![vec![[80.0, 0.0, 60.0, 12.0], [0.0, 20.0, 70.0, 12.0]]]);
+        let english = find(
+            &page(&["see the vector", "quality here"]),
+            &needle("vector quality"),
+        );
+        assert_eq!(
+            english,
+            vec![vec![[80.0, 0.0, 60.0, 12.0], [0.0, 20.0, 70.0, 12.0]]]
+        );
         // Japanese joins across the break with no space at all.
         let japanese = find(&page(&["ベクター品", "質で表示"]), &needle("品質"));
         assert_eq!(japanese.len(), 1);
@@ -172,8 +193,14 @@ mod tests {
 
     #[test]
     fn plain_joins_lines_like_find() {
-        assert_eq!(plain(&page(&["see the vector", "quality here"])), "see the vector quality here");
-        assert_eq!(plain(&page(&["ベクター品", "質で表示"])), "ベクター品質で表示");
+        assert_eq!(
+            plain(&page(&["see the vector", "quality here"])),
+            "see the vector quality here"
+        );
+        assert_eq!(
+            plain(&page(&["ベクター品", "質で表示"])),
+            "ベクター品質で表示"
+        );
     }
 
     #[test]

@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A vv can be steered from another program.** An interactive vv listens on a Unix socket
+  named after the file it shows (`$XDG_RUNTIME_DIR/vecview/<hash>.sock`) and turns to page N
+  on a `page N` line. See "Turning pages from another program" in `docs/usage.md`.
+- **The nvim plugin keeps a vv in another pane on the cursor's page.** Run `vv doc.typ` in a
+  pane of any multiplexer or terminal; nvim finds it by the file and sends it the page the
+  cursor is on. No `:VV` needed. A `vv doc.pdf` beside `doc.typ` / `doc.md` is followed too,
+  matched against the text of that PDF itself, so it never jumps to a page the PDF doesn't
+  have the text on.
+- `vv --no-follow` opens no control socket, for a view that should stay where it is.
+- **`:VVPane` opens vv in a pane beside nvim** (the current file, `pdf` for the PDF of the same
+  name, `!` for `--no-follow`), in herdr, tmux, zellij, WezTerm or kitty, found among nvim's
+  ancestor processes. The focus stays in nvim, and the new vv follows the cursor.
 - `vv --text <file>` prints the text of every page of a PDF, Typst or Markdown document and
   exits. Each page ends with a form feed, so the form feeds also give the page count.
 - **The nvim plugin follows the cursor.** In a Typst or Markdown source the preview shows the
@@ -44,6 +56,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ms; before, every page turn compiled the whole document again and a save compiled it twice.
   Markdown is compiled once per save. Compile errors are shown with `vim.notify`. It also no
   longer redraws when some other window changes size.
+- SIGTERM and SIGHUP now end vv as Ctrl-C does, so it cleans up after itself when its pane or
+  window is closed (typst's temporary pages, and the control socket).
 - The nvim plugin no longer turns past the last page. `:VVNext` there used to report a render
   error and keep counting, so `:VVPrev` then took as many presses to come back.
 

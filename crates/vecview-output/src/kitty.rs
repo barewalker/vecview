@@ -190,7 +190,12 @@ impl KittyBackend {
 
     /// Transfers the image data in 4096-byte chunks. `first_control` is the control-key string
     /// attached to the first chunk (e.g. `a=T,f=32,s=W,v=H`).
-    fn transmit(&self, out: &mut impl Write, rgba: &[u8], first_control: &str) -> std::io::Result<()> {
+    fn transmit(
+        &self,
+        out: &mut impl Write,
+        rgba: &[u8],
+        first_control: &str,
+    ) -> std::io::Result<()> {
         // RGBA tends to be mostly a single color (white background), so zlib compression (o=z) is
         // dramatically effective. s/v (pixel dimensions) stay at the uncompressed size. This greatly
         // reduces the amount transferred over tmux passthrough.
@@ -217,7 +222,13 @@ impl KittyBackend {
     /// origin while the old image stays displayed, and the old image is freed only after being
     /// covered. Since we don't clear the whole screen with 2J, there is no blank frame (flicker)
     /// between erasing and the new image arriving.
-    fn display_direct(&self, out: &mut impl Write, rgba: &[u8], w: u32, h: u32) -> std::io::Result<()> {
+    fn display_direct(
+        &self,
+        out: &mut impl Write,
+        rgba: &[u8],
+        w: u32,
+        h: u32,
+    ) -> std::io::Result<()> {
         let new_id = self.next_id();
         let old = *self.live.borrow();
         // Move the cursor back to the origin and overlay the new image at the same size while the
@@ -243,7 +254,13 @@ impl KittyBackend {
     /// and its cells left untouched. Compression dominates the cost of a frame, so a redraw that
     /// changes a line or two (the caret moving through a selection) drops from the price of a whole
     /// page to that of one strip.
-    fn display_placeholder(&self, out: &mut impl Write, rgba: &[u8], w: u32, h: u32) -> std::io::Result<()> {
+    fn display_placeholder(
+        &self,
+        out: &mut impl Write,
+        rgba: &[u8],
+        w: u32,
+        h: u32,
+    ) -> std::io::Result<()> {
         let (cols, rows) = cell_footprint(w, h);
 
         // Only when the cell footprint changes (terminal resize etc.) do we clear the whole screen
@@ -255,7 +272,10 @@ impl KittyBackend {
         if resized {
             out.write_all(b"\x1b[2J\x1b[H")?;
             // The cells are gone, so nothing on screen can be reused.
-            self.band_live.borrow_mut().iter_mut().for_each(|b| *b = None);
+            self.band_live
+                .borrow_mut()
+                .iter_mut()
+                .for_each(|b| *b = None);
             *self.last_frame.borrow_mut() = None;
         }
 
@@ -276,11 +296,9 @@ impl KittyBackend {
             let old = self.band_live.borrow()[band];
             // Unchanged pixels mean the band already on screen is still correct.
             let unchanged = old.is_some()
-                && self
-                    .last_frame
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|p| p.len() == rgba.len() && p[span.clone()] == rgba[span.clone()]);
+                && self.last_frame.borrow().as_ref().is_some_and(|p| {
+                    p.len() == rgba.len() && p[span.clone()] == rgba[span.clone()]
+                });
             if unchanged {
                 continue;
             }
@@ -384,7 +402,10 @@ impl OutputBackend for KittyBackend {
         // "unchanged" when the image behind it no longer exists.
         *self.live.borrow_mut() = None;
         *self.last_footprint.borrow_mut() = None;
-        self.band_live.borrow_mut().iter_mut().for_each(|b| *b = None);
+        self.band_live
+            .borrow_mut()
+            .iter_mut()
+            .for_each(|b| *b = None);
         *self.last_frame.borrow_mut() = None;
         Ok(())
     }

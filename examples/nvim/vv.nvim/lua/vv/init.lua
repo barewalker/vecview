@@ -27,6 +27,12 @@ local config = {
 	vv = "vv", -- vv executable name (on PATH).
 	-- Follow the cursor in Typst / Markdown sources: show the page holding the text around it.
 	sync = true,
+	-- `:VVPane` opens vv in a new pane of the terminal multiplexer nvim runs in. "auto" picks it from the
+	-- environment (herdr, tmux, zellij, WezTerm, kitty); or name one; or give a function(line) that opens a pane
+	-- running the shell command `line` and returns true, or false and a reason.
+	pane = "auto",
+	pane_direction = "right", -- "right" or "below"
+	pane_ratio = 0.5, -- The new pane's share, where the multiplexer takes one.
 }
 
 local state = {
@@ -418,28 +424,29 @@ local function typst_root(file)
 	return vim.fs.root(file, { "typst.toml", ".git" })
 end
 
-local function stop_watch()
-	if state.watch then
+-- A `typst watch` belongs to a job: the preview (`state`) or the vv in another pane being followed (`remote`).
+-- The job holds the process (`watch`), the PDF it writes (`watch_out`) and whether a compile is under way.
+local function stop_watch(job)
+	if job.watch then
 		pcall(function()
-			state.watch:kill(15)
+			job.watch:kill(15)
 		end)
-		state.watch = nil
+		job.watch = nil
 	end
-	if state.source_watch then
-		os.remove(state.source_watch)
-		state.source_watch = nil
+	if job.watch_out then
+		os.remove(job.watch_out)
+		job.watch_out = nil
 	end
-	state.compiling = false
+	job.compiling = false
 end
 
 -- For a Typst file, keep `typst watch` running instead of compiling afresh on every save. typst then recompiles
 -- only what changed, whenever a file the document uses is saved (an included chapter, a figure too): about 50 ms
 -- for a deck full of photos where a fresh `typst compile` takes about 550, most of it reloading fonts and images.
--- It writes a temporary PDF that becomes `state.source`; `on_compiled` runs after every successful compile.
--- Returns false when typst can't be started (then the caller falls back to `compile`).
-local function start_watch(on_compiled)
-	stop_watch()
-	local file = state.file
+-- It writes a temporary PDF; `on_compiled(pdf)` runs after every successful compile. Returns false when typst
+-- can't be started (then the caller falls back to `compile`).
+local function start_watch(job, file, on_compiled)
+	stop_watch(job)
 	local out = vim.fn.tempname() .. ".pdf"
 	local cmd = { "typst", "watch" }
 	local root = typst_root(file)
@@ -452,11 +459,10 @@ local function start_watch(on_compiled)
 	local errors, failed = {}, false
 	local function on_line(line)
 		if line:find("compiled successfully", 1, true) or line:find("compiled with warnings", 1, true) then
-			state.compiling, failed = false, false
-			state.source = out
-			on_compiled()
+			job.compiling, failed = false, false
+			on_compiled(out)
 		elseif line:find("compiled with errors", 1, true) then
-			state.compiling, failed, errors = false, true, {}
+			job.compiling, failed, errors = false, true, {}
 			vim.defer_fn(function()
 				if failed and #errors > 0 then
 					vim.notify("typst:\n" .. table.concat(errors, "\n"), vim.log.levels.ERROR)
@@ -464,7 +470,7 @@ local function start_watch(on_compiled)
 				failed = false
 			end, 200)
 		elseif line:find("compiling", 1, true) then
-			state.compiling, failed = true, false
+			job.compiling, failed = true, false
 		elseif failed and not line:find("^watching ") and not line:find("^writing to ") then
 			errors[#errors + 1] = line
 		end
@@ -477,7 +483,7 @@ local function start_watch(on_compiled)
 				return
 			end
 			vim.schedule(function()
-				if state.file ~= file or state.source_watch ~= out then
+				if job.watch_out ~= out then
 					return
 				end
 				local text = partial .. data
@@ -496,11 +502,34 @@ local function start_watch(on_compiled)
 	if not ok then
 		return false
 	end
-	state.watch, state.source_watch = proc, out
+	job.watch, job.watch_out = proc, out
 	return true
 end
 
--- Read every page's text with `vv --text` (pages end with a form feed). Gives the page count too.
+-- Every page's text of the PDF `source`, normalized, via `vv --text` (pages end with a form feed); `cb(texts)` gets
+-- it, on the main loop. Nothing is called when it fails (a compile error while typing keeps the previous text).
+local function read_texts(source, cb)
+	vim.system({ config.vv, "--text", source }, { text = true }, function(res)
+		vim.schedule(function()
+			if res.code ~= 0 then
+				if (res.stderr or ""):find("--text", 1, true) and not state.warned_old then
+					state.warned_old = true
+					vim.notify("vv: this vv has no --text (0.5.0+); pages will not follow the cursor", vim.log.levels.WARN)
+				end
+				return
+			end
+			local texts = {}
+			for page in (res.stdout or ""):gmatch("([^\f]*)\f") do
+				texts[#texts + 1] = normalize(page)
+			end
+			if #texts > 0 then
+				cb(texts)
+			end
+		end)
+	end)
+end
+
+-- Read the preview's pages' text. Gives the page count too.
 local function load_text(on_done)
 	local file, source = state.file, state.source
 	if not file or not source then
@@ -510,35 +539,19 @@ local function load_text(on_done)
 		state.pages, state.texts = 1, nil -- SVG: always one page, no text.
 		return on_done and on_done()
 	end
-	vim.system({ config.vv, "--text", source }, { text = true }, function(res)
-		vim.schedule(function()
-			if state.file ~= file then
-				return
-			end
-			if res.code ~= 0 then
-				if (res.stderr or ""):find("--text", 1, true) and not state.warned_old then
-					state.warned_old = true
-					vim.notify("vv: this vv has no --text (0.4.2+); the preview will not follow the cursor", vim.log.levels.WARN)
-				end
-				return -- A compile error while typing: keep the previous text until the next good save.
-			end
-			local texts = {}
-			for page in (res.stdout or ""):gmatch("([^\f]*)\f") do
-				texts[#texts + 1] = normalize(page)
-			end
-			if #texts == 0 then
-				return
-			end
-			state.pages, state.texts = #texts, texts
-			if state.page > state.pages then
-				state.page = state.pages
-				M.render()
-			end
-			show_page_number()
-			if on_done then
-				on_done()
-			end
-		end)
+	read_texts(source, function(texts)
+		if state.file ~= file then
+			return
+		end
+		state.pages, state.texts = #texts, texts
+		if state.page > state.pages then
+			state.page = state.pages
+			M.render()
+		end
+		show_page_number()
+		if on_done then
+			on_done()
+		end
 	end)
 end
 
@@ -560,13 +573,13 @@ local function strip_markup(line)
 	return line
 end
 
--- Pages whose text contains `s` (already normalized). Too short to tell pages apart → none.
-local function pages_with(s)
+-- Pages of `texts` whose text contains `s` (already normalized). Too short to tell pages apart → none.
+local function pages_with(texts, s)
 	local out = {}
 	if #s < 6 then
 		return out
 	end
-	for p, text in ipairs(state.texts) do
+	for p, text in ipairs(texts) do
 		if text:find(s, 1, true) then
 			out[#out + 1] = p
 		end
@@ -575,10 +588,10 @@ local function pages_with(s)
 end
 
 -- Of several candidate pages, the one nearest to the page shown (so a phrase that repeats doesn't jump far).
-local function nearest(pages)
+local function nearest(pages, current)
 	local best
 	for _, p in ipairs(pages) do
-		if not best or math.abs(p - state.page) < math.abs(best - state.page) then
+		if not best or math.abs(p - current) < math.abs(best - current) then
 			best = p
 		end
 	end
@@ -586,17 +599,17 @@ local function nearest(pages)
 end
 
 -- Score each page by the stretches of `line` it contains (longer stretches count for more). Best page or nil.
-local function score_line(line)
+local function score_line(texts, current, line)
 	local score = {}
 	for piece in strip_markup(line):gmatch("[^%p]+") do
 		local n = normalize(piece)
-		for _, p in ipairs(pages_with(n)) do
+		for _, p in ipairs(pages_with(texts, n)) do
 			score[p] = (score[p] or 0) + #n * #n
 		end
 	end
 	local best
 	for p, sc in pairs(score) do
-		if not best or sc > score[best] or (sc == score[best] and math.abs(p - state.page) < math.abs(best - state.page)) then
+		if not best or sc > score[best] or (sc == score[best] and math.abs(p - current) < math.abs(best - current)) then
 			best = p
 		end
 	end
@@ -606,17 +619,17 @@ end
 -- The page holding the text at the cursor, or nil when nothing there can be found on any page (code, math, a
 -- line typed since the last save...). Tries, in order: the stretch of text the cursor is in (between punctuation),
 -- the part of it before the cursor, the part after (these two settle a sentence split by a page break), the whole
--- line, then the lines above.
-local function sync_page()
+-- line, then the lines above. `texts` are the pages' text, `current` the page shown now.
+local function sync_page(texts, current)
 	local row, col = unpack(vim.api.nvim_win_get_cursor(0))
 	local line = vim.api.nvim_buf_get_lines(0, row - 1, row, false)[1] or ""
 	local clean = strip_markup(line)
 	for s, piece, e in clean:gmatch("()([^%p]+)()") do
 		if col + 1 >= s and col + 1 <= e then
 			for _, cand in ipairs({ piece, clean:sub(s, col), clean:sub(col + 1, e - 1) }) do
-				local hits = pages_with(normalize(cand))
+				local hits = pages_with(texts, normalize(cand))
 				if #hits > 0 then
-					return nearest(hits)
+					return nearest(hits, current)
 				end
 			end
 			break
@@ -624,7 +637,7 @@ local function sync_page()
 	end
 	local lines = vim.api.nvim_buf_get_lines(0, math.max(0, row - 31), row, false)
 	for i = #lines, 1, -1 do
-		local p = score_line(lines[i])
+		local p = score_line(texts, current, lines[i])
 		if p then
 			return p
 		end
@@ -639,7 +652,7 @@ local function follow_cursor()
 	if vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ":p") ~= state.file then
 		return
 	end
-	local p = sync_page()
+	local p = sync_page(state.texts, state.page)
 	if not p or p == state.sync_page then
 		return
 	end
@@ -648,6 +661,415 @@ local function follow_cursor()
 		state.page = p
 		show_page_number()
 		M.render()
+	end
+end
+
+-- ---------------------------------------------------------------------------------------------------------------
+-- Following a vv in another pane or window.
+--
+-- An interactive vv listens on a socket named after the file it shows (vv's src/control.rs), so a vv started by hand
+-- in any terminal, multiplexer pane or window can be found from the file alone. While one shows the file being
+-- edited, or the PDF of the same name beside it, the cursor's page is sent to it as `page N`. A vv started with
+-- --no-follow opens no socket and is left alone.
+--
+-- The page is found as for the preview, by matching text:
+--   * a vv showing the source (doc.typ / doc.md): against a PDF compiled by our own `typst watch` (Typst) or once
+--     per save (Markdown), since vv's own compile makes SVG, which has no text;
+--   * a vv showing doc.pdf: against that PDF itself, re-read whenever it changes. Its pages are then the ones that
+--     vv shows even when the PDF is older than the source or made some other way, and a PDF that has nothing to
+--     do with the source simply never matches.
+
+-- The vvs being followed, by socket: { sock, kind = "source" | "pdf", file, texts, page, sync_page, mtime }, plus
+-- the fields of a `typst watch` job for a source.
+local remotes = {}
+
+-- FNV-1a, 32 bits, as vv computes it: 0x01000193 = 2^24 + 403, which keeps every product exact in a double.
+local function fnv1a32(str)
+	local h = 0x811c9dc5
+	for i = 1, #str do
+		h = bit.bxor(h, str:byte(i)) % 4294967296
+		h = (bit.lshift(h, 24) % 4294967296 + h * 403) % 4294967296
+	end
+	return h
+end
+
+-- The socket a vv showing `file` (a real path) listens on.
+local function socket_path(file)
+	local dir
+	local run = vim.env.XDG_RUNTIME_DIR
+	if run and run ~= "" then
+		dir = run .. "/vecview"
+	else
+		dir = (vim.env.TMPDIR or "/tmp"):gsub("/+$", "") .. "/vecview-" .. (vim.env.USER or "user")
+	end
+	return string.format("%s/%08x.sock", dir, fnv1a32(file))
+end
+
+-- Whether a vv is listening on `sock`. A socket file can outlive its vv (one killed with SIGKILL, or an older vv
+-- killed by any signal); one nobody listens on is removed here.
+local function alive(sock)
+	if not vim.uv.fs_stat(sock) then
+		return false
+	end
+	local ok, ch = pcall(vim.fn.sockconnect, "pipe", sock)
+	if ok and type(ch) == "number" and ch > 0 then
+		vim.fn.chanclose(ch)
+		return true
+	end
+	os.remove(sock)
+	return false
+end
+
+local stop_remote
+
+local function send(sock, msg)
+	local pipe = vim.uv.new_pipe(false)
+	pipe:connect(sock, function(err)
+		if err then
+			pipe:close()
+			-- Nobody listens: the vv was killed and left its socket behind.
+			vim.schedule(function()
+				if not alive(sock) then
+					stop_remote(sock)
+				end
+			end)
+			return
+		end
+		pipe:write(msg, function()
+			pipe:close()
+		end)
+	end)
+end
+
+local function mtime_of(file)
+	local st = vim.uv.fs_stat(file)
+	return st and (st.mtime.sec .. "." .. st.mtime.nsec)
+end
+
+stop_remote = function(sock)
+	local r = remotes[sock]
+	if r then
+		stop_watch(r)
+		remotes[sock] = nil
+	end
+end
+
+local function stop_all_remotes()
+	for sock in pairs(remotes) do
+		stop_remote(sock)
+	end
+end
+
+local follow_remote
+
+-- Read the text of a followed PDF, noting its mtime only once the read worked (a PDF caught half written is read
+-- again at the next check).
+local function read_remote_pdf(r)
+	local m = mtime_of(r.file)
+	read_texts(r.file, function(texts)
+		if remotes[r.sock] ~= r then
+			return
+		end
+		r.texts, r.sync_page, r.mtime = texts, nil, m
+		follow_remote()
+	end)
+end
+
+-- Start following the vv on `sock`, which shows `file` (a source to compile, or a PDF to read).
+local function start_remote(sock, kind, file)
+	local page = remotes[sock] and remotes[sock].page or 1 -- Kept when restarting for the same vv.
+	stop_remote(sock)
+	local r = { sock = sock, kind = kind, file = file, page = page }
+	remotes[sock] = r
+	if kind == "pdf" then
+		r.mtime = "" -- Not read yet.
+		return read_remote_pdf(r)
+	end
+	local function got(pdf)
+		read_texts(pdf, function(texts)
+			if remotes[sock] == r then
+				r.texts, r.sync_page = texts, nil
+				follow_remote()
+			end
+		end)
+	end
+	if ext_of(file) == "typ" and vim.fn.executable("typst") == 1 and start_watch(r, file, got) then
+		return
+	end
+	local out = vim.fn.tempname() .. ".pdf"
+	r.watch_out = out
+	vim.system({ config.vv, "--pdf", file, "-o", out }, { text = true }, function(res)
+		vim.schedule(function()
+			if remotes[sock] == r and res.code == 0 then
+				got(out)
+			end
+		end)
+	end)
+end
+
+-- Send the cursor's page to every vv showing the current buffer's file or its PDF.
+follow_remote = function()
+	if not config.sync then
+		return
+	end
+	local name = vim.api.nvim_buf_get_name(0)
+	if name == "" or not SYNCABLE[ext_of(name)] then
+		return
+	end
+	local file = vim.uv.fs_realpath(name)
+	if not file then
+		return
+	end
+	local targets = { [socket_path(file)] = { "source", file } }
+	local pdf = vim.uv.fs_realpath((file:gsub("%.[^./]+$", "")) .. ".pdf")
+	if pdf then
+		targets[socket_path(pdf)] = { "pdf", pdf }
+	end
+	-- Those for a file no longer being edited stop (their typst watch with them).
+	for sock in pairs(remotes) do
+		if not targets[sock] then
+			stop_remote(sock)
+		end
+	end
+	for sock, t in pairs(targets) do
+		local kind, target = t[1], t[2]
+		local r = remotes[sock]
+		if not vim.uv.fs_stat(sock) then
+			stop_remote(sock) -- No vv there, or it quit.
+		elseif not r or r.file ~= target then
+			if alive(sock) then
+				start_remote(sock, kind, target)
+			end
+		else
+			if kind == "pdf" and r.mtime ~= "" and mtime_of(target) ~= r.mtime then
+				r.mtime = "" -- Being read.
+				read_remote_pdf(r)
+			end
+			if r.texts then
+				local p = sync_page(r.texts, r.page)
+				if p and p ~= r.sync_page then
+					r.sync_page, r.page = p, p
+					send(sock, "page " .. p .. "\n")
+				end
+			end
+		end
+	end
+end
+
+-- ---------------------------------------------------------------------------------------------------------------
+-- Opening vv in a pane beside nvim (`:VVPane`).
+--
+-- Each multiplexer has its own command for a new pane. Where one can, the pane gets a shell and `vv <file>` is typed
+-- into it, so the user's shell setup applies (a `vv` wrapper function, its environment). The focus stays in nvim.
+
+local function run(cmd)
+	local out = vim.fn.system(cmd)
+	return vim.v.shell_error == 0, vim.trim(out)
+end
+
+local PANES = {}
+
+PANES.herdr = function(line)
+	local split = { "herdr", "pane", "split" }
+	if vim.env.HERDR_PANE_ID then
+		vim.list_extend(split, { "--pane", vim.env.HERDR_PANE_ID })
+	end
+	vim.list_extend(split, {
+		"--direction",
+		config.pane_direction == "below" and "down" or "right",
+		"--ratio",
+		tostring(config.pane_ratio),
+		"--cwd",
+		vim.fn.getcwd(),
+		"--no-focus",
+	})
+	local ok, out = run(split)
+	if not ok then
+		return false, out
+	end
+	local okj, res = pcall(vim.json.decode, out)
+	local id = okj and res and res.result and res.result.pane and res.result.pane.pane_id
+	if not id then
+		return false, "no pane id in herdr's reply"
+	end
+	-- herdr's shell isn't reading yet right after the split; text sent at once would sit at the prompt unrun.
+	vim.defer_fn(function()
+		local okr, err = run({ "herdr", "pane", "run", id, line })
+		if not okr then
+			vim.notify("vv: herdr pane run: " .. err, vim.log.levels.ERROR)
+		end
+	end, 400)
+	return true
+end
+
+PANES.tmux = function(line)
+	local split = { "tmux", "split-window", "-d", "-P", "-F", "#{pane_id}" }
+	if vim.env.TMUX_PANE then
+		vim.list_extend(split, { "-t", vim.env.TMUX_PANE })
+	end
+	vim.list_extend(split, {
+		config.pane_direction == "below" and "-v" or "-h",
+		"-l",
+		math.floor(config.pane_ratio * 100) .. "%",
+		"-c",
+		vim.fn.getcwd(),
+	})
+	local ok, id = run(split)
+	if not ok then
+		return false, id
+	end
+	-- Typed input waits in the pane's terminal until its shell reads it.
+	return run({ "tmux", "send-keys", "-t", id, line, "Enter" })
+end
+
+PANES.wezterm = function(line)
+	local split = { "wezterm", "cli", "split-pane", config.pane_direction == "below" and "--bottom" or "--right" }
+	vim.list_extend(split, { "--percent", tostring(math.floor(config.pane_ratio * 100)), "--cwd", vim.fn.getcwd() })
+	if vim.env.WEZTERM_PANE then
+		vim.list_extend(split, { "--pane-id", vim.env.WEZTERM_PANE })
+	end
+	local ok, id = run(split)
+	if not ok then
+		return false, id
+	end
+	ok = run({ "wezterm", "cli", "send-text", "--pane-id", id, "--no-paste", line .. "\r" })
+	if vim.env.WEZTERM_PANE then
+		run({ "wezterm", "cli", "activate-pane", "--pane-id", vim.env.WEZTERM_PANE })
+	end
+	return ok
+end
+
+PANES.kitty = function(line)
+	-- Needs kitty's remote control (allow_remote_control in kitty.conf).
+	local ok, id = run({
+		"kitty",
+		"@",
+		"launch",
+		"--location",
+		config.pane_direction == "below" and "hsplit" or "vsplit",
+		"--keep-focus",
+		"--cwd",
+		vim.fn.getcwd(),
+	})
+	if not ok then
+		return false, id .. " (kitty needs allow_remote_control)"
+	end
+	return run({ "kitty", "@", "send-text", "--match", "id:" .. id, line .. "\r" })
+end
+
+PANES.zellij = function(line)
+	-- zellij runs a command directly rather than typing it into a shell.
+	return run({
+		"zellij",
+		"run",
+		"--direction",
+		config.pane_direction == "below" and "down" or "right",
+		"--cwd",
+		vim.fn.getcwd(),
+		"--",
+		vim.o.shell,
+		"-ic",
+		line,
+	})
+end
+
+-- Process names of the multiplexers, as /proc/<pid>/comm shows them.
+local ANCESTORS = {
+	{ "^tmux", "tmux" }, -- "tmux: server"
+	{ "^herdr", "herdr" },
+	{ "^zellij", "zellij" },
+	{ "^wezterm", "wezterm" }, -- "wezterm-gui", "wezterm-mux-server"
+	{ "^kitty$", "kitty" },
+}
+
+-- The multiplexer nvim runs in: the nearest one among its ancestor processes. The environment can't tell, since
+-- it is inherited inward: a tmux started inside herdr still carries HERDR_ENV, and opening "the herdr pane" from
+-- there would split a pane of the outer herdr session. Without /proc (macOS), the environment is all there is.
+local function detect_pane()
+	local pid = vim.fn.getpid()
+	for _ = 1, 64 do
+		local f = io.open("/proc/" .. pid .. "/stat")
+		if not f then
+			break
+		end
+		local stat = f:read("*l") or ""
+		f:close()
+		local comm, ppid = stat:match("^%d+ %((.*)%) %S+ (%d+)")
+		if not comm then
+			break
+		end
+		for _, a in ipairs(ANCESTORS) do
+			if comm:find(a[1]) then
+				return a[2]
+			end
+		end
+		pid = tonumber(ppid)
+		if not pid or pid <= 1 then
+			return nil
+		end
+	end
+	if vim.env.TMUX then
+		return "tmux"
+	elseif vim.env.ZELLIJ then
+		return "zellij"
+	elseif vim.env.HERDR_PANE_ID then
+		return "herdr"
+	elseif vim.env.WEZTERM_PANE then
+		return "wezterm"
+	elseif vim.env.KITTY_WINDOW_ID then
+		return "kitty"
+	end
+end
+
+-- Open vv on `arg` in a new pane: a file, "pdf" for the PDF of the same name as the current buffer, or nothing for
+-- the current buffer's file. `no_follow` starts it with --no-follow. When a vv already shows that file, none is
+-- opened; it is just brought to the cursor's page.
+function M.pane(arg, no_follow)
+	local name = vim.api.nvim_buf_get_name(0)
+	local file
+	if arg == "pdf" then
+		file = name ~= "" and (name:gsub("%.[^./]+$", "") .. ".pdf") or nil
+	elseif arg and arg ~= "" then
+		file = vim.fn.fnamemodify(vim.fn.expand(arg), ":p")
+	else
+		file = name
+	end
+	file = file and vim.uv.fs_realpath(file)
+	if not file then
+		vim.notify("vv: no such file" .. (arg == "pdf" and " (no PDF of that name yet)" or ""), vim.log.levels.WARN)
+		return
+	end
+	if not no_follow and alive(socket_path(file)) then
+		vim.notify("vv: already open in a pane", vim.log.levels.INFO)
+		for _, r in pairs(remotes) do
+			r.sync_page = nil
+		end
+		follow_remote()
+		return
+	end
+	local line = "vv " .. (no_follow and "--no-follow " or "") .. vim.fn.shellescape(file)
+	local how = config.pane
+	if how == "auto" then
+		how = detect_pane()
+	end
+	local open = type(how) == "function" and how or PANES[how or ""]
+	if not open then
+		vim.notify("vv: no terminal multiplexer found (set `pane` in the options)", vim.log.levels.WARN)
+		return
+	end
+	local ok, err = open(line)
+	if not ok then
+		vim.notify("vv: could not open a pane: " .. tostring(err or ""), vim.log.levels.ERROR)
+		return
+	end
+	-- Bring it to the cursor's page once it is up and listening.
+	for _, ms in ipairs({ 1500, 3000 }) do
+		vim.defer_fn(function()
+			for _, r in pairs(remotes) do
+				r.sync_page = nil
+			end
+			follow_remote()
+		end, ms)
 	end
 end
 
@@ -746,7 +1168,7 @@ local function setup_autocmds()
 		group = grp,
 		callback = function()
 			term.clear(state.image_id)
-			stop_watch()
+			stop_watch(state)
 			if state.source and state.source ~= state.file then
 				os.remove(state.source)
 			end
@@ -794,14 +1216,18 @@ function M.open(file)
 			follow_cursor()
 		end)
 	end
-	stop_watch()
-	if ext ~= "typ" or vim.fn.executable("typst") == 0 or not start_watch(after_compile) then
+	local function watched(out)
+		state.source = out
+		after_compile()
+	end
+	stop_watch(state)
+	if ext ~= "typ" or vim.fn.executable("typst") == 0 or not start_watch(state, file, watched) then
 		compile(after_compile)
 	end
 end
 
 function M.close()
-	stop_watch()
+	stop_watch(state)
 	if state.cover_timer then
 		state.cover_timer:stop()
 	end
@@ -895,7 +1321,11 @@ function M.toggle_sync()
 	vim.notify("vv: follow cursor " .. (config.sync and "on" or "off"))
 	if config.sync then
 		state.sync_page = nil
+		for _, r in pairs(remotes) do
+			r.sync_page = nil
+		end
 		follow_cursor()
+		follow_remote()
 	end
 end
 
@@ -914,6 +1344,32 @@ function M.refresh()
 	M.render()
 end
 
+-- Watch for a vv in another pane: on entering a buffer, a moment after the cursor stops, and (for Markdown, which
+-- has no typst watch) after a save.
+local function setup_follow()
+	local grp = vim.api.nvim_create_augroup("VvFollow", { clear = true })
+	local timer = vim.uv.new_timer()
+	vim.api.nvim_create_autocmd({ "BufEnter", "CursorMoved", "CursorMovedI" }, {
+		group = grp,
+		callback = function()
+			timer:stop()
+			timer:start(150, 0, vim.schedule_wrap(follow_remote))
+		end,
+	})
+	vim.api.nvim_create_autocmd("BufWritePost", {
+		group = grp,
+		callback = function(ev)
+			local file = vim.uv.fs_realpath(ev.match)
+			for sock, r in pairs(remotes) do
+				if r.kind == "source" and not r.watch and r.file == file then
+					start_remote(sock, "source", file)
+				end
+			end
+		end,
+	})
+	vim.api.nvim_create_autocmd("VimLeavePre", { group = grp, callback = stop_all_remotes })
+end
+
 function M.setup(opts)
 	config = vim.tbl_deep_extend("force", config, opts or {})
 	if opts and opts.width and not opts.size then
@@ -929,6 +1385,17 @@ function M.setup(opts)
 	cmd("VVPrev", M.prev_page, { desc = "vecview: previous page" })
 	cmd("VVRefresh", M.refresh, { desc = "vecview: redraw" })
 	cmd("VVSync", M.toggle_sync, { desc = "vecview: toggle following the cursor" })
+	setup_follow()
+	cmd("VVPane", function(a)
+		M.pane(a.args, a.bang)
+	end, {
+		nargs = "?",
+		bang = true,
+		complete = function(lead)
+			return vim.list_extend({ "pdf" }, vim.fn.getcompletion(lead, "file"))
+		end,
+		desc = "vecview: open vv in a pane beside nvim (pdf: the PDF of the same name; !: --no-follow)",
+	})
 	cmd("VVLayout", function(a)
 		M.layout(a.args)
 	end, {

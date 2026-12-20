@@ -175,20 +175,19 @@ impl Renderer {
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
         });
 
-        let bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("vecview-bgl"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                }],
-            });
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vecview-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("vecview-pl"),
@@ -345,7 +344,8 @@ impl Renderer {
         // if the supersampled texture would exceed the GPU's max 2D dimension.
         let max_dim = self.device.limits().max_texture_dimension_2d.max(1);
         let mut ss = aa_supersample();
-        while ss > 1 && (target_w.saturating_mul(ss) > max_dim || target_h.saturating_mul(ss) > max_dim)
+        while ss > 1
+            && (target_w.saturating_mul(ss) > max_dim || target_h.saturating_mul(ss) > max_dim)
         {
             ss -= 1;
         }
@@ -355,7 +355,12 @@ impl Renderer {
         let geometry = tessellate(page)?;
 
         // The multisample texture for MSAA and its resolve target (copy source) texture.
-        let msaa = self.create_texture(width, height, SAMPLE_COUNT, wgpu::TextureUsages::RENDER_ATTACHMENT);
+        let msaa = self.create_texture(
+            width,
+            height,
+            SAMPLE_COUNT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+        );
         let resolve = self.create_texture(
             width,
             height,
@@ -627,10 +632,22 @@ struct ImageDraw {
 /// Expands a page-coordinate rectangle [x, y, w, h] into 2 triangles (6 vertices) that map the entire texture.
 fn image_quad(rect: [f32; 4]) -> [ImageVertex; 6] {
     let [x, y, w, h] = rect;
-    let tl = ImageVertex { position: [x, y], uv: [0.0, 0.0] };
-    let tr = ImageVertex { position: [x + w, y], uv: [1.0, 0.0] };
-    let br = ImageVertex { position: [x + w, y + h], uv: [1.0, 1.0] };
-    let bl = ImageVertex { position: [x, y + h], uv: [0.0, 1.0] };
+    let tl = ImageVertex {
+        position: [x, y],
+        uv: [0.0, 0.0],
+    };
+    let tr = ImageVertex {
+        position: [x + w, y],
+        uv: [1.0, 0.0],
+    };
+    let br = ImageVertex {
+        position: [x + w, y + h],
+        uv: [1.0, 1.0],
+    };
+    let bl = ImageVertex {
+        position: [x, y + h],
+        uv: [0.0, 1.0],
+    };
     [tl, tr, br, tl, br, bl]
 }
 
@@ -657,7 +674,12 @@ fn tessellate(page: &Page) -> Result<VertexBuffers<Vertex, u32>> {
             .tessellate_path(
                 &bg,
                 &FillOptions::default(),
-                &mut BuffersBuilder::new(&mut buffers, WithColor { color: [1.0, 1.0, 1.0, 1.0] }),
+                &mut BuffersBuilder::new(
+                    &mut buffers,
+                    WithColor {
+                        color: [1.0, 1.0, 1.0, 1.0],
+                    },
+                ),
             )
             .map_err(|e| anyhow!("background tessellation failed: {e:?}"))?;
     }
@@ -846,6 +868,9 @@ mod tests {
         let idx = ((h / 2 * w + w / 2) * 4) as usize;
         let (r, g, b, a) = (rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]);
         eprintln!("center pixel = ({r}, {g}, {b}, {a})");
-        assert!(r > 200 && g < 60 && b < 60, "center is not red: ({r},{g},{b},{a})");
+        assert!(
+            r > 200 && g < 60 && b < 60,
+            "center is not red: ({r},{g},{b},{a})"
+        );
     }
 }

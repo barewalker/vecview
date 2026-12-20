@@ -36,7 +36,8 @@ to runtimepath in `config` before `require`-ing it:
 ```lua
 {
   "barewalker/vecview",
-  cmd = { "VV", "VVToggle", "VVClose", "VVNext", "VVPrev", "VVRefresh", "VVSync", "VVLayout", "VVSize" },
+  ft = { "typst", "markdown" }, -- so it can follow a vv in another pane (see below)
+  cmd = { "VV", "VVToggle", "VVClose", "VVNext", "VVPrev", "VVRefresh", "VVSync", "VVLayout", "VVSize", "VVPane" },
   keys = {
     { "<leader>vv", "<cmd>VVToggle<cr>", desc = "vecview preview" },
     -- Alt+. / Alt+, (the > < keys). Not Alt+n / Alt+p: LazyVim binds those per buffer once
@@ -79,6 +80,7 @@ To set it up manually, add `examples/nvim/vv.nvim` to runtimepath and call
 | `:VVSync` | Turn following the cursor off / on |
 | `:VVLayout [pos]` | Move the preview to `right` / `below` / `left` / `above`; without an argument, to the next one |
 | `:VVSize n` | The preview's share of the editor: `0.6` sets it, `+0.1` / `-0.1` change it |
+| `:VVPane[!] [file\|pdf]` | Open vv in a new pane beside nvim, on the current file, on the PDF of the same name (`pdf`) or on `file`; `!` starts it with `--no-follow` (see "A vv in another pane") |
 
 Open a `.typ` and run `:VV` → the preview appears in a split beside the text
 (a split rather than a float, so no text is hidden under it; the cursor never
@@ -92,6 +94,36 @@ project root is the nearest folder above the file with `typst.toml` or `.git`
 notifications. The last row shows the page number
 and the page count.
 
+### A vv in another pane
+
+If you'd rather keep vv in a pane of its own (herdr, tmux, zellij, a kitty or
+WezTerm split, or another terminal window), just run `vv doc.typ` there. While
+the plugin is loaded (load it on `ft = { "typst", "markdown" }`), it notices the
+vv showing the file you are editing and sends it the cursor's page, the same way
+the built-in preview follows the cursor.
+
+A vv showing the PDF of the same name (`vv doc.pdf` while you edit `doc.typ` or
+`doc.md`, with the PDF made by your own `typst watch`, a Makefile...) is followed
+too. Its page is found in the text of that PDF itself, so the page sent is one
+that vv really shows, even when the PDF is older than the source; a PDF that has
+nothing to do with the source never matches, so its vv is never moved. To look
+at a document without it following the cursor, start that vv with
+`vv --no-follow`.
+
+`:VVPane` opens that vv for you: it splits the pane nvim is in and types
+`vv <file>` into the new pane's shell (so a `vv` wrapper function in your shell
+setup applies), leaving the focus in nvim. `:VVPane pdf` opens the PDF of the
+same name, `:VVPane!` adds `--no-follow`. If a vv already shows the file, none
+is opened; it is just brought to the cursor's page. The multiplexer is the
+nearest one among nvim's ancestor processes — herdr, tmux, zellij, WezTerm or
+kitty (which needs `allow_remote_control`) — not the environment, which a
+nested one inherits from the outer one. The `pane` option names one, or takes a
+function that opens a pane running a given shell command. No `:VV` is needed, and nvim draws
+nothing; vv keeps its own zoom, search and copy. It works with any multiplexer
+because vv is found by the file, through the socket it listens on (see
+`docs/usage.md`), not through the terminal. nvim and vv must run on the same
+machine. `:VVSync` turns it off and on along with the preview's following.
+
 ### Following the cursor
 
 In a Typst or Markdown source the preview turns to the page that holds the text
@@ -103,7 +135,7 @@ and line breaks. When the cursor's line has nothing to find (code, math, a
 that appears on several pages picks the one nearest to the page shown.
 
 A page turned by hand with `:VVNext` / `:VVPrev` stays until the cursor reaches
-text on a different page. Following needs a vv with `--text` (0.4.2 or later);
+text on a different page. Following needs a vv with `--text` (0.5.0 or later);
 an older one keeps the manual page turns and says so once.
 
 ## Configuration
@@ -115,6 +147,8 @@ an older one keeps the manual page turns and says so once.
 | `size` | `0.5` | Its share of the editor: of the width for right/left, of the height for above/below (0.1–0.9). `width` is still read as this |
 | `vv` | `"vv"` | The vv executable name |
 | `sync` | `true` | Follow the cursor in Typst / Markdown sources (see above) |
+| `pane` | `"auto"` | How `:VVPane` opens a pane: `"auto"`, `"herdr"`, `"tmux"`, `"zellij"`, `"wezterm"`, `"kitty"`, or `function(line)` that opens one running the shell command `line` and returns `true` (or `false, reason`) |
+| `pane_direction` / `pane_ratio` | `"right"` / `0.5` | Where the new pane goes (`"right"` or `"below"`) and its share |
 
 ## Known limitations (MVP)
 
