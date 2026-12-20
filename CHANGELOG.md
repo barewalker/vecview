@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- vecview builds on macOS again. Waiting for the terminal's cell-size reply used a library
+  that was only pulled in on Linux. macOS remains untested beyond the build.
+
 ## [0.4.0] - 2026-12-20
 
 ### Added

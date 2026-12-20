@@ -17,6 +17,10 @@ flate2 = "1"
 anyhow.workspace = true
 icy_sixel = "0.5.0"
 
+# Waiting for the terminal's reply to the cell-size query needs poll(2), on any Unix.
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
+
+# The framebuffer backend is Linux only.
 [target.'cfg(target_os = "linux")'.dependencies]
 memmap2.workspace = true
-nix.workspace = true

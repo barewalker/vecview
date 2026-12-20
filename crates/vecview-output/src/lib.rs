@@ -95,6 +95,16 @@ fn query_cell_px() -> Option<(u32, u32)> {
 }
 
 /// Read a `CSI 6 ; height ; width t` reply from stdin within `timeout`, returning `(width, height)`.
+///
+/// Elsewhere than on Unix there is no way to wait on stdin with a timeout here, so the query goes
+/// unanswered and the cell size falls back to `VECVIEW_CELL_PX` or the default.
+#[cfg(not(unix))]
+fn read_cell_reply(_timeout: std::time::Duration) -> Option<(u32, u32)> {
+    None
+}
+
+/// Read a `CSI 6 ; height ; width t` reply from stdin within `timeout`, returning `(width, height)`.
+#[cfg(unix)]
 fn read_cell_reply(timeout: std::time::Duration) -> Option<(u32, u32)> {
     use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
     use std::io::Read;
